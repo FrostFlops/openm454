@@ -548,10 +548,18 @@ Unless a range is named, the result was the same on every range from 10 mV/div t
   The same thing in time: right after a step the reading overshoots (0.7-1.0 % of the step on A0, 0.3 % on A1 and
   A3, nothing on A2), passes the final value within about 3 ms, sits on the other side of it at 5-10 ms (0.3 % on
   A0, 0.6 % on A1 and A2, 0.85 % on A3) and is settled after about 50 ms. The fraction is the same for a 60 mV step
-  at 10 mV/div and a 6 V step at 1 V/div. `--cal` corrects the DC gain, so an amplitude or RMS value of a signal
-  above ~200 Hz still reads high on this unit (about 1.0 % on A0, 0.7 % on A3, 0.5 % on A1, 0.3 % on A2), and a DC
-  level read within 50 ms of a large step is off by up to 1 % of that step. The numbers belong to the unit and the
-  channel.
+  at 10 mV/div and a 6 V step at 1 V/div.
+
+  It is the scope's, and it goes with the input. On 2026-12-02/03 a separate 12-bit ADC on the same node as the
+  scope's inputs saw the source flat within 0.03 % from 20 Hz to 10 kHz and settled within 1.5 us after a step,
+  while the scope showed the effect as above. It stayed with the input when the cables were moved to other inputs,
+  and it did not change between a 1x probe and a coax cable on the same node, with a second load on the node or
+  without it, or with the source's USB ground isolated from the PC. Its size changes from day to day, though: a
+  week after the table above, at 1 kHz, A0 read +0.6-0.7 %, A3 +0.3 %, A2 +0.2 % and A1 0.0-0.1 % (the table's
+  day: 1.0, 0.7, 0.3 and 0.5 %). Take the table as an example of this unit, not as a correction.
+
+  `--cal` corrects the DC gain only, so an amplitude or RMS value of a signal above ~200 Hz can still read up to
+  about 1 % high, and a DC level read within 50 ms of a large step can be off by up to 1 % of that step.
 - **Overdrive.** After 0.5 s at 5.7 V on 20-100 mV/div (57 to 285 times the screen) the reading sits at one rail
   for 2-5 ms, swings to the other, and is within 2 codes after 0.1 s and within 1 code after 0.2 s. At 200 mV/div
   (7 times the screen) it is within 2 codes after 20-50 ms. The driver waits 0.3 s after a saturated capture.
@@ -561,6 +569,10 @@ Unless a range is named, the result was the same on every range from 10 mV/div t
   screen and 1 % small around the centre; A0, A2 and A3 show nothing like it (at most 0.9 codes on A2 and A3).
   (The rare samples that read 3-4 codes off are described under "Data and time".)
   With `--cal` the ranges agree with each other within about 0.5 % (20 mV/div and below: 1.5 %).
+- **Zero on the coarse ranges.** With `--cal`, two fixed levels near 0 V (about -22 and +26 mV) read the same within
+  1 mV at 20 and 100 mV/div, but moved by up to 37 mV at 0.5-2 V/div, differently per input and per channel-count
+  mode. At 2 V/div one code is 68 mV, so that is 0.2-0.5 code, inside the calibration's own residual. Read a small
+  DC level on the finest range that holds the signal.
 - **Between channels** (two-channel mode, 1 V/div). A0 against A1, with the source's own differences removed by
   swapping the cables: delay 0.1 ns, gain ratio 0.999 with `--cal`. A2 against A3, with the source's channel delay
   taken from that measurement: 0.3 ns. With `--cal` all four inputs agree in DC gain within about 0.7 %.
@@ -640,7 +652,8 @@ V = ((code - zero_code) - (zero_lsb + slope * offset_div)) / gain * volts_per_co
   `--bw20` on a channel its gain is multiplied by the table's `bw20_gain` for the channel-count mode in use, and
   the channel's record shows `bw20_gain`; a table without that entry leaves the limit uncorrected and says so in
   the note.
-- The table corrects the DC gain. Signals above ~200 Hz can read up to about 1 % higher (same section).
+- The table corrects the DC gain. Signals above ~200 Hz can read up to about 1 % higher, by an amount that
+  changes from day to day (same section). The zero is good to a fraction of a code, which is tens of mV at 1-2 V/div.
 - `log` without interleave (up to 100 MSa/s) uses the `34` table.
 - With a 10x probe the table applies at the BNC; the probe's own ratio is not corrected.
 - Keep inputs within about +-7 divisions absolute: the front end compresses above that with large offsets.
