@@ -50,7 +50,7 @@ class Device:
         info['fw_version'], info['panel_version'] = '0x%04X' % fw, '0x%04X' % panel
         if fw < FW_MIN or panel < PANEL_MIN:
             t.close()
-            raise DscopeError('FW_TOO_OLD', 'device firmware 0x%04X / panel 0x%04X older than DSWave 1.2.1 expects' % (fw, panel),
+            raise DscopeError('FW_TOO_OLD', 'device firmware 0x%04X / panel 0x%04X older than DSWave expects' % (fw, panel),
                               'let the official DSWave update the device once; this driver never flashes firmware')
         status = t.read16(regs.HW_STATUS)
         info['fpga_configured_now'] = False

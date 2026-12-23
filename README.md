@@ -16,7 +16,7 @@ by USB tracing; see `docs/PROTOCOL.md`.
 ## Use
 
 Requirements: Windows, Python 3.10+, the scope bound to WinUSB (it is by default), a USB 3 port and cable (captures
-refuse a USB 2 link with `UNSUPPORTED`), and DSWave 1.2.1, needed once to
+refuse a USB 2 link with `UNSUPPORTED`), and DSWave 1.2.1 or 1.3.0, needed once to
 extract the FPGA bitstream (it is never redistributed). Close DSWave before using the driver: the scope accepts one
 USB client.
 
@@ -30,8 +30,9 @@ state (`state/`) and captures (`captures/`).
 
 ### Where the FPGA bitstream comes from
 
-DSWave 1.2.1 (`DSWave.exe`) is needed once. openm454 only reads its files, looks in these places in order (each may
-be the folder holding `DSWave.exe` or the exe itself) and searches no disk beyond them:
+DSWave 1.2.1 or 1.3.0 (`DSWave.exe`) is needed once; both carry the same M454 bitstream, and other versions are
+refused. openm454 only reads its files, looks in these places in order (each may be the folder holding `DSWave.exe` or
+the exe itself) and searches no disk beyond them:
 
 1. the environment variable `OPENM454_DSWAVE` (`DSCOPE_DSWAVE` is accepted too);
 2. the path saved in `state/dswave.json` of the data folder (written by `openm454 setup --dswave`, below);
@@ -42,12 +43,13 @@ be the folder holding `DSWave.exe` or the exe itself) and searches no disk beyon
 
 The bitstream is extracted the first time the scope's FPGA has to be configured (the first command after the scope is
 powered up) or by `setup --dswave`, checked by SHA-256 and cached in `firmware/` of the data folder; DSWave can then be
-closed, moved or uninstalled. `setup` without `--dswave` only reports (`cached`, `dswave`, `source`, `ready`). If nothing is found, the error is `FIRMWARE_SOURCE` (exit 6)
+closed, moved, updated or uninstalled. `setup` without `--dswave` only reports (`cached`, `dswave`, `dswave_version`,
+`source`, `ready`). If nothing is found, the error is `FIRMWARE_SOURCE` (exit 6)
 with what was searched and what to do. To see the state, or to tell openm454 where DSWave is once (no scope needed):
 
 ```
 python -m openm454 setup                          # cached? where is DSWave found, and how
-python -m openm454 setup --dswave <folder>        # check DSWave 1.2.1 there, cache the bitstream, save the path
+python -m openm454 setup --dswave <folder>        # check the DSWave there, cache the bitstream, save the path
 ```
 
 The saved path is read, with no restart, by every openm454 process that uses the same data folder (the MCP server
@@ -1095,7 +1097,7 @@ Every error has a code, a message and a hint, so the next step is clear:
 | `BUSY` | 4 | DSWave or another openm454 process holds the scope |
 | `TIMEOUT_NO_TRIGGER` | 5 | nothing triggered within `--timeout` (`--trig-mode normal`) |
 | `TRIGGER_OUT_OF_RANGE` | 2 | the trigger level is outside the channel's visible range (the message gives it); in normal and auto mode (with `--trig-mode force` the trigger is not used and the level is clamped) |
-| `FIRMWARE_SOURCE` | 6 | DSWave 1.2.1 not found (or the file is not 1.2.1), so the FPGA bitstream cannot be extracted; the message lists what was searched, the hint names `openm454 setup --dswave <folder>` |
+| `FIRMWARE_SOURCE` | 6 | DSWave 1.2.1 or 1.3.0 not found (or the file is another version), so the FPGA bitstream cannot be extracted; the message lists what was searched, the hint names `openm454 setup --dswave <folder>` |
 | `UNSUPPORTED` | 6 | the scope is connected at USB 2 speed; capture, watch, stream and log need a USB 3 (SuperSpeed) link |
 | `USB_NO_MEM` | 6 | Linux only: the reads a capture queues do not fit the kernel usbfs buffer (`usbfs_memory_mb`, 16 MiB by default, shared by every USB device). Raised before the setup program when this capture alone exceeds the limit, at submit when another process holds part of it; the message has the queued bytes and the limit, the hint the one-line fix. A budget that cannot hold the geometry's queue is used for as many reads as fit, as long as the queue keeps at least 4 reads or at least 2 reads that hold 4 MiB (4 reads of a capture's ~1 MiB, 3 of ~2 MB, 2-3 of a live stream's 4-10 MB); capture, stream and log report the depth used as `acq.transfers`, and `acq.transfers_wanted` names the wanted depth when it was lowered (MCP summaries show both only then). At the stock 16 MiB: a fast capture queues 15 x 1 MiB, ~2 MB reads 8, `stream -c A0 --rate 400M` 2, `-c A0,D0 --rate 200M` 3; `-c A0,D0` at 400M and 12 channels at 100M are refused (they need `usbfs_memory_mb` >= 18 and >= 20; for stream, `--record-first` needs far less). The error comes only when not even the floor fits (nothing was written to the scope). A NO_MEM during a run is not reported as `USB_NO_MEM` but as `DEVICE_ERROR` (exit 6, the scope is left running and the next open stops it). `log --plan` shows the depth it asks for as `transfers_planned` |
 | `INVALID_ARG` | 2 | an argument is wrong or impossible for this channel set, or the `log --hook` file cannot be used (missing, syntax or import error, no `process()`) |

@@ -376,10 +376,10 @@ def build_parser():
     st.add_argument('--fixture', choices=['file', 'standard'], default='file',
                     help='file (default): the wiring recorded in state/fixture.json; standard: the standard bench '
                          'fixture is wired right now (this run only)')
-    su = sub.add_parser('setup', help='where the FPGA bitstream comes from (DSWave 1.2.1): show it, or record the '
-                                      'DSWave folder once for every openm454 process, the MCP server included (no USB)')
+    su = sub.add_parser('setup', help='where the FPGA bitstream comes from (DSWave 1.2.1 or 1.3.0): show it, or '
+                                      'record the DSWave folder once for every openm454 process, the MCP server included (no USB)')
     su.add_argument('--dswave', default=None, metavar='FOLDER',
-                    help='DSWave 1.2.1 folder (or its DSWave.exe): checked, the bitstream cached, the path saved in '
+                    help='DSWave 1.2.1 or 1.3.0 folder (or its DSWave.exe): checked, the bitstream cached, the path saved in '
                          'state/dswave.json of the data folder')
     ca = sub.add_parser('cal', help="opt-in calibration file of this unit (state/calibration.json): status, a neutral "
                                     "template to fill in, import (no USB unless --bind)")

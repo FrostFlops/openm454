@@ -88,6 +88,11 @@ Embedded in DSWave.exe 1.2.1 (SHA-256 `A21A1D41...ECA42C`) at file offset 0xC471
 container: `b'DSLZ'`, u32 BE raw size (466,408), 32-byte SHA-256 of the raw data
 (`f45a97ea44ffda110cffc659eaba250d191985f7e60fdfcbd153b57372e9cfa1`), then one LZ4 block.
 The raw image starts with 16 x 0xFF and the byte-swapped Spartan-6 sync word `55 99 AA 66`.
+DSWave 1.3.0 (2026-11-20, SHA-256 `681F8729...EA2136`) embeds the same container byte for byte at 0xD3D520, and at
+0xD7B940 a second one (465,304 bytes) for another device. Its M454 hardware descriptor (2A0E:0080) asks for the same
+versions (MCU 0x3110, panel 0x3100, bin 0x3100) and its MCU and panel images and gain (VGA) tables are identical to
+1.2.1's, so it does not change the device (compared 2026-12-23, static only: 1.3.0's register programs were not
+recorded; everything else in this file describes 1.2.1).
 `openm454/firmware.py` extracts and verifies it from a local DSWave install; it is never redistributed.
 
 ## 5. Security handshake

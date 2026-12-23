@@ -10,7 +10,7 @@ M454 使用比开源 DSView 所支持设备更新的("v3")USB 协议。该协议
 
 ## 使用
 
-环境要求:Windows、Python 3.10+、示波器已绑定 WinUSB(默认即是)、USB 3 接口和线缆(USB 2 连接下采集会以 `UNSUPPORTED` 拒绝),以及 DSWave 1.2.1(只需用一次,用来提取 FPGA 比特流,本项目绝不再分发它)。使用驱动前请关闭 DSWave:示波器只接受一个 USB 客户端。
+环境要求:Windows、Python 3.10+、示波器已绑定 WinUSB(默认即是)、USB 3 接口和线缆(USB 2 连接下采集会以 `UNSUPPORTED` 拒绝),以及 DSWave 1.2.1 或 1.3.0(只需用一次,用来提取 FPGA 比特流,本项目绝不再分发它)。使用驱动前请关闭 DSWave:示波器只接受一个 USB 客户端。
 
 ```
 pip install openm454            # or, from a clone: pip install -e .
@@ -20,7 +20,7 @@ openm454 的数据文件夹就是克隆下来的仓库本身,对于 pip 安装�
 
 ### FPGA 比特流从哪里来
 
-需要用到一次 DSWave 1.2.1(`DSWave.exe`)。openm454 只读取它的文件,按以下顺序查找(每一项可以是存放 `DSWave.exe` 的文件夹,也可以是 exe 本身),除此之外不会搜索任何磁盘:
+需要用到一次 DSWave 1.2.1 或 1.3.0(`DSWave.exe`);两者内嵌的 M454 比特流相同,其他版本会被拒绝。openm454 只读取它的文件,按以下顺序查找(每一项可以是存放 `DSWave.exe` 的文件夹,也可以是 exe 本身),除此之外不会搜索任何磁盘:
 
 1. 环境变量 `OPENM454_DSWAVE`(也接受 `DSCOPE_DSWAVE`);
 2. 数据文件夹中 `state/dswave.json` 保存的路径(由下面的 `openm454 setup --dswave` 写入);
@@ -28,11 +28,11 @@ openm454 的数据文件夹就是克隆下来的仓库本身,对于 pip 安装�
 4. 注册表中 DSWave 的 Windows 卸载项:正常安装的 DSWave 无需任何设置即可找到;
 5. `%ProgramFiles%`、`%ProgramFiles(x86)%` 和 `%LOCALAPPDATA%\Programs`,分别查找其中的 `DSWave\` 或 `DreamSourceLab\DSWave\`。
 
-首次需要配置示波器的 FPGA 时(示波器上电后的第一条命令)或执行 `setup --dswave` 时,会提取比特流,用 SHA-256 校验,并缓存到数据文件夹的 `firmware/` 中;此后 DSWave 可以关闭、移动或卸载。不带 `--dswave` 的 `setup` 只做报告(`cached`、`dswave`、`source`、`ready`)。如果什么都没找到,错误为 `FIRMWARE_SOURCE`(退出码 6),并说明搜索了哪些位置以及该怎么做。若要查看状态,或一次性告诉 openm454 DSWave 在哪里(无需示波器):
+首次需要配置示波器的 FPGA 时(示波器上电后的第一条命令)或执行 `setup --dswave` 时,会提取比特流,用 SHA-256 校验,并缓存到数据文件夹的 `firmware/` 中;此后 DSWave 可以关闭、移动、更新或卸载。不带 `--dswave` 的 `setup` 只做报告(`cached`、`dswave`、`dswave_version`、`source`、`ready`)。如果什么都没找到,错误为 `FIRMWARE_SOURCE`(退出码 6),并说明搜索了哪些位置以及该怎么做。若要查看状态,或一次性告诉 openm454 DSWave 在哪里(无需示波器):
 
 ```
 python -m openm454 setup                          # cached? where is DSWave found, and how
-python -m openm454 setup --dswave <folder>        # check DSWave 1.2.1 there, cache the bitstream, save the path
+python -m openm454 setup --dswave <folder>        # check the DSWave there, cache the bitstream, save the path
 ```
 
 使用同一数据文件夹的每个 openm454 进程都会读取保存的路径,无需重启(包括 MCP 服务器:如果它是用 `-e OPENM454_HOME=<folder>` 注册的,运行 `setup` 时要使用相同的 `OPENM454_HOME`)。
@@ -658,7 +658,7 @@ claude mcp add -s user openm454 -e "OPENM454_DSWAVE=<folder>" -- openm454-mcp
 | `BUSY` | 4 | DSWave 或另一个 openm454 进程占用着示波器 |
 | `TIMEOUT_NO_TRIGGER` | 5 | 在 `--timeout` 内没有触发(`--trig-mode normal`) |
 | `TRIGGER_OUT_OF_RANGE` | 2 | 触发电平超出该通道的可见范围(信息中会给出范围);仅限 normal 和 auto 模式(使用 `--trig-mode force` 时不使用触发,电平会被限幅) |
-| `FIRMWARE_SOURCE` | 6 | 未找到 DSWave 1.2.1(或文件不是 1.2.1),因此无法提取 FPGA 比特流;信息列出了搜索过的位置,提示中给出 `openm454 setup --dswave <folder>` |
+| `FIRMWARE_SOURCE` | 6 | 未找到 DSWave 1.2.1 或 1.3.0(或文件是其他版本),因此无法提取 FPGA 比特流;信息列出了搜索过的位置,提示中给出 `openm454 setup --dswave <folder>` |
 | `UNSUPPORTED` | 6 | 示波器以 USB 2 速度连接;capture、watch、stream 和 log 需要 USB 3(SuperSpeed)连接 |
 | `USB_NO_MEM` | 6 | 仅 Linux:一次 capture 排队的读取放不进内核 usbfs 缓冲(`usbfs_memory_mb`,默认 16 MiB,所有 USB 设备共用)。本次 capture 自己就超限时在 setup 程序之前抛出,被其他进程占去一部分时在 submit 时抛出;信息里是排队的字节数和当前上限,提示里给出改法。预算装不下几何给的队列时,按能装下的数量排队,前提是队列至少保留 4 个读取,或至少 2 个合计 4 MiB 的读取(capture 约 1 MiB 的读取 4 个,约 2 MB 的 3 个,实时流 4-10 MB 的 2-3 个);capture、stream、log 都用 `acq.transfers` 报告实际深度,深度被降低时 `acq.transfers_wanted` 给出期望深度(MCP 摘要只在此时显示这两项)。默认 16 MiB 时:快速 capture 排 15 x 1 MiB,约 2 MB 的读取 8 个,`stream -c A0 --rate 400M` 2 个,`-c A0,D0 --rate 200M` 3 个;400M 的 `-c A0,D0` 和 100M 的 12 通道会被拒绝(分别需要 `usbfs_memory_mb` >= 18 和 >= 20;stream 可用 `--record-first`,所需小得多)。只有连下限都装不下才报错(此时未向示波器写入任何内容)。运行中途的 NO_MEM 不报 `USB_NO_MEM`,而是 `DEVICE_ERROR`(退出码 6,示波器仍在运行,下次打开时会先停止它)。`log --plan` 里它请求的深度叫 `transfers_planned` |
 | `INVALID_ARG` | 2 | 某个参数有误,或对该通道组合不可行,或 `log --hook` 的文件无法使用(缺失、语法或导入错误、没有 `process()`) |

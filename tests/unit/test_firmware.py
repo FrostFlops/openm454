@@ -1,6 +1,6 @@
-"""Finding DSWave 1.2.1 for the FPGA bitstream (no hardware, no real DSWave, no real registry).
+"""Finding DSWave (1.2.1 or 1.3.0) for the FPGA bitstream (no hardware, no real DSWave, no real registry).
 
-A synthetic DSWave.exe carries a small DSLZ container; the module's hash constants are patched to match it. The
+Synthetic DSWave.exe builds carry a small DSLZ container; the module's hash constants are patched to match them. The
 Windows registry is a fake winreg module, the data folder and the environment are temporary.
 """
 import hashlib
@@ -69,7 +69,8 @@ def lz4_literals(raw):
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     """Temporary data folder, no DSWave variables, no Program Files variables, an empty fake registry and a
-    synthetic DSWave 1.2.1: env.make(folder) writes DSWave.exe there (good=False: another version)."""
+    synthetic DSWave: env.make(folder) writes DSWave.exe 1.2.1 there (version='1.3.0': that build, with the same
+    container at another offset behind one of another device; good=False: a version that is not supported)."""
     root = tmp_path / 'home'
     monkeypatch.setattr(fw, 'ROOT', str(root))
     monkeypatch.setattr(fw, 'CACHE', str(root / 'firmware' / 'm454_fpga_3100.bin'))
@@ -81,18 +82,20 @@ def env(monkeypatch, tmp_path):
 
     raw = bytes(range(256)) * 9 + b'end'
     blob = b'DSLZ' + struct.pack('>I', len(raw)) + hashlib.sha256(raw).digest() + lz4_literals(raw)
-    exe = b'MZ' + b'\0' * 62 + blob + b'rest of the program'
-    monkeypatch.setattr(fw, 'DSLZ_OFFSET', 64)
+    other = b'DSLZ' + struct.pack('>I', 5) + hashlib.sha256(b'other').digest() + lz4_literals(b'other')
+    exes = {'1.2.1': b'MZ' + b'\0' * 62 + blob + b'rest of the program',
+            '1.3.0': b'MZ' + b'\0' * 62 + other + blob + b'rest of the newer program'}
+    monkeypatch.setattr(fw, 'DSWAVES', {hashlib.sha256(x).hexdigest().upper(): (v, x.index(blob))
+                                        for v, x in exes.items()})
     monkeypatch.setattr(fw, 'DSLZ_LEN', len(blob))
     monkeypatch.setattr(fw, 'RAW_SIZE', len(raw))
     monkeypatch.setattr(fw, 'RAW_SHA256', hashlib.sha256(raw).hexdigest())
-    monkeypatch.setattr(fw, 'DSWAVE_EXE_SHA256', hashlib.sha256(exe).hexdigest().upper())
 
-    def make(folder, good=True):
+    def make(folder, good=True, version='1.2.1'):
         os.makedirs(str(folder), exist_ok=True)
         p = os.path.join(str(folder), 'DSWave.exe')
         with open(p, 'wb') as f:
-            f.write(exe if good else exe + b'1.3.0')
+            f.write(exes[version] if good else exes[version] + b'9.9.9')
         return p
 
     return types.SimpleNamespace(root=root, tmp=tmp_path, reg=reg, raw=raw, make=make, mp=monkeypatch)
@@ -167,7 +170,7 @@ def test_registry_scan_is_read_only_and_finds_dswave_in_both_views(env):
     dirs = fw.registry_dirs()
     assert same(dirs[0], new) and any(same(d, old) for d in dirs)
     assert not any('DSView' in d or 'other' in d for d in dirs)
-    assert same(dirs[-1], old)                               # the 1.2.1 entries come first
+    assert same(dirs[-1], old)                               # the supported versions come first
     r = env.reg
     assert r.access and all(a & ~(r.KEY_READ | r.KEY_WOW64_64KEY | r.KEY_WOW64_32KEY) == 0 for a in r.access)
     assert all(a & r.KEY_READ == r.KEY_READ for a in r.access)
@@ -218,6 +221,33 @@ def test_found_through_the_registry_extracted_once_then_cached(env):
     assert st['cached'] and st['ready'] and st['dswave'] is None and 'hint' not in st
 
 
+@pytest.mark.parametrize('version', ['1.2.1', '1.3.0'])
+def test_both_supported_versions_give_the_same_bitstream(env, version):
+    d = env.tmp / 'DSWave'
+    exe = env.make(d, version=version)
+    env.reg.tree[('HKLM', 0x100)] = {'DSWave': entry('DSWave ' + version, version, loc=str(d))}
+    assert fw.dswave_version(exe) == version and fw.extract_from_exe(exe) == env.raw
+    st = fw.status(verify=True)
+    assert (st['source'], st['dswave_version']) == ('registry', version) and 'dswave_version' not in fw.status()
+    assert fw.save_dswave(str(d))['dswave_version'] == version and fw.bitstream() == env.raw
+
+
+def test_registry_lists_1_3_0_before_an_unsupported_version(env):
+    old, new = env.tmp / 'a', env.tmp / 'b'
+    env.reg.tree[('HKLM', 0x100)] = {'A': entry('DSWave 1.2.0', '1.2.0', loc=str(old)),
+                                     'B': entry('DSWave 1.3.0', '1.3.0', loc=str(new))}
+    assert [same(d, w) for d, w in zip(fw.registry_dirs(), (new, old))] == [True, True]
+
+
+def test_a_supported_exe_with_a_damaged_container_is_refused(env):
+    exe = env.make(env.tmp / 'x', version='1.3.0')
+    v, off = fw.DSWAVES[hashlib.sha256(open(exe, 'rb').read()).hexdigest().upper()]
+    env.mp.setattr(fw, 'DSWAVES', {k: (n, o + (n == v)) for k, (n, o) in fw.DSWAVES.items()})     # wrong offset
+    with pytest.raises(DscopeError) as ei:
+        fw.extract_from_exe(exe)
+    assert ei.value.code == 'FIRMWARE_SOURCE' and 'container' in ei.value.message
+
+
 def test_builtin_lz4_decoder_too(env):
     env.make(env.root / 'DSWave')
     env.mp.setitem(sys.modules, 'lz4', None)
@@ -226,8 +256,8 @@ def test_builtin_lz4_decoder_too(env):
 
 
 def test_wrong_version_is_skipped_and_reported(env):
-    env.mp.setenv('OPENM454_DSWAVE', str(env.tmp / 'v13'))
-    env.make(env.tmp / 'v13', good=False)
+    env.mp.setenv('OPENM454_DSWAVE', str(env.tmp / 'v99'))
+    env.make(env.tmp / 'v99', good=False)
     good = env.make(env.tmp / 'pf' / 'DreamSourceLab' / 'DSWave')
     env.mp.setenv('ProgramFiles', str(env.tmp / 'pf'))
     assert fw.locate()[0] == 'env' and fw.locate(verify=True) == ('folder', good)
@@ -237,7 +267,7 @@ def test_wrong_version_is_skipped_and_reported(env):
     os.remove(good)
     with pytest.raises(DscopeError) as ei:
         fw.bitstream()
-    assert 'not DSWave 1.2.1' in ei.value.message and 'v13' in ei.value.message
+    assert 'not DSWave 1.2.1 or 1.3.0' in ei.value.message and 'v99' in ei.value.message
 
 
 def test_corrupt_cache_is_replaced(env):
@@ -256,7 +286,7 @@ def test_not_found_says_what_to_do_including_for_the_mcp_server(env):
         fw.bitstream()
     e = ei.value
     assert e.code == 'FIRMWARE_SOURCE' and e.exit_code == 6
-    assert 'DSWave 1.2.1 not found' in e.message and 'OPENM454_DSWAVE=%s' % (env.tmp / 'typo') in e.message
+    assert 'DSWave 1.2.1 or 1.3.0 not found' in e.message and 'OPENM454_DSWAVE=%s' % (env.tmp / 'typo') in e.message
     h = e.hint
     assert 'claude mcp add -s user openm454 -e "OPENM454_DSWAVE=<folder>" -- openm454-mcp' in h
     assert "'--'" in h and 'restart Claude' in h and 'background' in h
@@ -291,10 +321,10 @@ def test_save_dswave_refuses_a_missing_or_wrong_file(env):
     with pytest.raises(DscopeError) as ei:
         fw.save_dswave(str(env.tmp / 'nothing'))
     assert ei.value.code == 'INVALID_ARG'
-    bad = env.make(env.tmp / 'v13', good=False)
+    bad = env.make(env.tmp / 'v99', good=False)
     with pytest.raises(DscopeError) as ei:
         fw.save_dswave(bad)
-    assert ei.value.code == 'FIRMWARE_SOURCE' and 'not DSWave 1.2.1' in ei.value.message
+    assert ei.value.code == 'FIRMWARE_SOURCE' and 'not DSWave 1.2.1 or 1.3.0' in ei.value.message
     assert not os.path.exists(fw.SAVED) and fw.cached() is None
     st = fw.save_dswave(bad, check=False)                        # recorded as asked, without the check
     assert st['source'] == 'saved' and not st['cached']

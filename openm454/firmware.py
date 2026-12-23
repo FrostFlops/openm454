@@ -1,6 +1,8 @@
 """Extract the M454 FPGA bitstream from a locally installed DSWave.exe (never redistributed).
 
-DSWave 1.2.1 embeds the bitstream in a 'DSLZ' container: b'DSLZ' + u32 BE raw size + SHA-256(raw) + LZ4 block.
+DSWave embeds the bitstream in a 'DSLZ' container: b'DSLZ' + u32 BE raw size + SHA-256(raw) + LZ4 block. The builds in
+DSWAVES (1.2.1 and 1.3.0) carry the same M454 container byte for byte, each at its own file offset; 1.3.0 also carries
+one for another device. A build that is not listed is refused, whatever it embeds.
 DSWave is needed once: the verified bitstream is cached in firmware/ in the data folder (openm454.paths.ROOT).
 
 Where DSWave.exe is looked for, in order (a folder holding DSWave.exe or the exe itself; files are only read):
@@ -23,8 +25,12 @@ import time
 from .errors import DscopeError
 from .paths import ROOT
 
-DSWAVE_EXE_SHA256 = 'A21A1D410593C4981F1D10309E7A819E60BBACA2558563249EE939BB37ECA42C'
-DSLZ_OFFSET, DSLZ_LEN = 0xC471E0, 0x3E414
+DSWAVES = {                             # SHA-256 of DSWave.exe: (version, file offset of the M454 container)
+    'A21A1D410593C4981F1D10309E7A819E60BBACA2558563249EE939BB37ECA42C': ('1.2.1', 0xC471E0),
+    '681F8729C832ABE556B50624E60146001385C0069AB16D916960E089EAEA2136': ('1.3.0', 0xD3D520),
+}
+VERSIONS = ' or '.join(v for v, _ in DSWAVES.values())
+DSLZ_LEN = 0x3E414
 RAW_SIZE = 466408
 RAW_SHA256 = 'f45a97ea44ffda110cffc659eaba250d191985f7e60fdfcbd153b57372e9cfa1'
 BIN_VERSION = 0x3100
@@ -118,8 +124,10 @@ def _exe_dir(cmd):
 
 def registry_dirs():
     """Install folders named by the DSWave uninstall entries (InstallLocation, else the folder of DisplayIcon or
-    UninstallString), DSWave 1.2.1 entries first."""
-    entries = sorted(_dswave_entries(), key=lambda e: '1.2.1' not in e['DisplayVersion'] + e['DisplayName'])
+    UninstallString), entries of the supported versions first."""
+    known = [v for v, _ in DSWAVES.values()]
+    entries = sorted(_dswave_entries(),
+                     key=lambda e: not any(v in e['DisplayVersion'] + e['DisplayName'] for v in known))
     out = []
     for e in entries:
         for d in (e['InstallLocation'].strip().strip('"'), _exe_dir(e['DisplayIcon']), _exe_dir(e['UninstallString'])):
@@ -168,21 +176,22 @@ def candidate_exes():
     return [p for _, p in candidates()]
 
 
-def is_dswave_121(path):
-    """True when the file is DSWave 1.2.1 (SHA-256 of the whole exe)."""
+def dswave_version(path):
+    """'1.2.1' or '1.3.0' when the file is that DSWave.exe (SHA-256 of the whole exe), else None."""
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1 << 20), b''):
             h.update(chunk)
-    return h.hexdigest().upper() == DSWAVE_EXE_SHA256
+    return DSWAVES.get(h.hexdigest().upper(), (None, None))[0]
 
 
 def locate(verify=False):
-    """-> (source, exe) of the first candidate that exists (verify=True: and is DSWave 1.2.1), else (None, None)."""
+    """-> (source, exe) of the first candidate that exists (verify=True: and is a supported DSWave), else
+    (None, None)."""
     for src, exe in candidates():
         if os.path.isfile(exe):
             try:
-                if not verify or is_dswave_121(exe):
+                if not verify or dswave_version(exe):
                     return src, exe
             except OSError:
                 continue
@@ -226,10 +235,11 @@ def _lz4_block_decode(src, size):
 def extract_from_exe(path):
     with open(path, 'rb') as f:
         data = f.read()
-    if hashlib.sha256(data).hexdigest().upper() != DSWAVE_EXE_SHA256:
-        raise DscopeError('FIRMWARE_SOURCE', '%s is not DSWave 1.2.1 (hash mismatch)' % path,
-                          'DSWave 1.2.1 is needed: other versions embed a different FPGA bitstream')
-    blob = data[DSLZ_OFFSET:DSLZ_OFFSET + DSLZ_LEN]
+    version, offset = DSWAVES.get(hashlib.sha256(data).hexdigest().upper(), (None, None))
+    if version is None:
+        raise DscopeError('FIRMWARE_SOURCE', '%s is not DSWave %s (hash mismatch)' % (path, VERSIONS),
+                          'DSWave %s is needed: the bitstream of other versions is not verified' % VERSIONS)
+    blob = data[offset:offset + DSLZ_LEN]
     if blob[:4] != b'DSLZ' or struct.unpack('>I', blob[4:8])[0] != RAW_SIZE:
         raise DscopeError('FIRMWARE_SOURCE', 'DSLZ container not found where expected')
     raw = _lz4_block_decode(blob[40:], RAW_SIZE)
@@ -266,17 +276,18 @@ def _write_cache(raw):
 
 
 def not_found_hint():
-    return ('install DSWave 1.2.1 from DreamSourceLab (it is then found through its uninstall entry), or tell openm454 '
-            'once where it is (<folder> holds DSWave.exe): %s saves the path in %s, which every openm454 process '
-            'reads, the MCP server included; or set OPENM454_DSWAVE=<folder>. The MCP server is started by Claude in '
-            'the background and does not see variables set later in a shell: give it the variable when registering it, '
+    return ('install DSWave ' + VERSIONS + ' from DreamSourceLab (it is then found through its uninstall entry), or '
+            'tell openm454 once where it is (<folder> holds DSWave.exe): %s saves the path in %s, which every openm454 '
+            'process reads, the MCP server included; or set OPENM454_DSWAVE=<folder>. The MCP server is started by Claude '
+            'in the background and does not see variables set later in a shell: give it the variable when registering it, '
             'claude mcp add -s user openm454 -e "OPENM454_DSWAVE=<folder>" -- openm454-mcp '
             "(in PowerShell write the separator in quotes: '--'), then restart Claude. After one extraction the "
             'bitstream is cached in %s and DSWave is no longer needed.' % (SAVE_CMD, SAVED, os.path.dirname(CACHE)))
 
 
 def bitstream():
-    """The verified FPGA bitstream: from the cache, else extracted from the first DSWave 1.2.1 found (and cached)."""
+    """The verified FPGA bitstream: from the cache, else extracted from the first supported DSWave found
+    (and cached)."""
     raw = cached()
     if raw is not None:
         return raw
@@ -295,20 +306,21 @@ def bitstream():
             continue
         _write_cache(raw)
         return raw
-    raise DscopeError('FIRMWARE_SOURCE', 'DSWave 1.2.1 not found; it is needed once to extract the FPGA bitstream '
+    raise DscopeError('FIRMWARE_SOURCE', 'DSWave %s not found; it is needed once to extract the FPGA bitstream '
                       '(openm454 does not redistribute it). Looked at $OPENM454_DSWAVE, the saved path, %s, the '
                       'Windows uninstall entries, Program Files and %%LOCALAPPDATA%%\\Programs%s'
-                      % (os.path.join(ROOT, 'DSWave'), ('. ' + '; '.join(problems)) if problems else ''),
+                      % (VERSIONS, os.path.join(ROOT, 'DSWave'), ('. ' + '; '.join(problems)) if problems else ''),
                       not_found_hint())
 
 
 def save_dswave(path, check=True):
     """Record where DSWave is (its folder or DSWave.exe) in state/dswave.json, for every later openm454 process.
-    check=True first verifies it is DSWave 1.2.1 and caches the bitstream (then DSWave is no longer needed).
+    check=True first verifies it is a supported DSWave and caches the bitstream (then DSWave is no longer needed).
     -> status()."""
     exe = os.path.abspath(exe_path(path))
     if not os.path.isfile(exe):
-        raise DscopeError('INVALID_ARG', 'no %s at %s' % (EXE, exe), 'give the DSWave 1.2.1 folder or its %s' % EXE)
+        raise DscopeError('INVALID_ARG', 'no %s at %s' % (EXE, exe),
+                          'give the DSWave %s folder or its %s' % (VERSIONS, EXE))
     if check:
         _write_cache(extract_from_exe(exe))
     tmp = '%s.%d.tmp' % (SAVED, os.getpid())
@@ -320,12 +332,16 @@ def save_dswave(path, check=True):
 
 
 def status(verify=False):
-    """Bitstream source report (no USB): {'cached', 'cache', 'dswave', 'source', 'saved', 'ready'[, 'hint']}.
+    """Bitstream source report (no USB): {'cached', 'cache', 'dswave', 'source', 'saved', 'ready'[, 'dswave_version']
+    [, 'hint']}.
     cached: the verified bitstream is in firmware/, so DSWave is not needed; dswave/source: the DSWave.exe the search
-    finds first and where it came from (env, saved, copy, registry, folder), verify=True: only DSWave 1.2.1 (hashes it);
+    finds first and where it came from (env, saved, copy, registry, folder), verify=True: only a supported DSWave
+    (hashes it), with its dswave_version;
     ready: the FPGA can be configured (cached, or a DSWave.exe found)."""
     src, exe = locate(verify)
     d = {'cached': cached() is not None, 'cache': CACHE, 'dswave': exe, 'source': src, 'saved': load_saved()}
+    if verify and exe is not None:
+        d['dswave_version'] = dswave_version(exe)
     d['ready'] = d['cached'] or exe is not None
     if not d['ready']:
         d['hint'] = not_found_hint()
