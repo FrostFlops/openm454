@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openm454"
 dynamic = ["version"]
+authors = [{ name = "Peijie Liu" }]
 description = "Open driver, CLI and MCP server for the DreamSourceLab DSCope M454 USB oscilloscope (v3 protocol), made for AI agents"
 readme = "README.md"
 license = "GPL-3.0-only"
@@ -25,6 +26,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/FrostFlops/openm454"
 Issues = "https://github.com/FrostFlops/openm454/issues"
+Firsthand = "https://peijie.dev/2026/11/08/project-firsthand/"
 
 [project.optional-dependencies]
 test = ["pytest", "hypothesis>=6.168,<7", "pytest-xdist>=3.6,<4"]   # 6.169+ needs Python 3.11
