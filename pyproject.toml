@@ -37,7 +37,7 @@ openm454 = "openm454.cli:main"
 openm454-mcp = "openm454.mcp_server:main"
 
 [tool.setuptools]
-packages = ["openm454", "openm454.usb", "openm454.dsp"]
+packages = ["openm454", "openm454.usb", "openm454.dsp", "openm454.session"]
 
 [tool.setuptools.package-data]
 openm454 = ["calibration_placeholder.json"]
