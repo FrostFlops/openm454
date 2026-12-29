@@ -23,3 +23,6 @@ DSWave/
 # Atheris: keep the checked-in seeds, ignore generated units and crash artifacts
 tests/fuzz/corpus/*/*
 !tests/fuzz/corpus/*/*.seed
+
+# local development
+/todo/
