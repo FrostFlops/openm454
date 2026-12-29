@@ -14,6 +14,7 @@ import time
 import numpy as np
 
 from . import measure
+from .dsp.fast_measure import measure_uint8_channel
 
 CODES_PER_DIV = 235.0 / 8.0          # 29.375
 CODE_MIN, CODE_MAX = 10, 245          # usable ADC range (profile ref_min/ref_max)
@@ -61,13 +62,15 @@ class Capture:
         to the capture's time base (t = 0 at the trigger), like time() and dump()."""
         a = self._win_start(ch, window)
         if ch.startswith('A'):
-            v = self.volts(ch)
+            codes = self.analog[ch]
             s = self.scale(ch)
             k = s.get('probe', 1.0) * s['volts_per_code']
             if window:
-                v = self._win(ch, v, window)
-            res = measure.analog(v, self.rate(ch), clip_lo=(CODE_MIN + 1 - s['zero_code']) * k,
-                                 clip_hi=(CODE_MAX - 1 - s['zero_code']) * k, edges_n=edges_n, lsb=k)
+                codes = self._win(ch, codes, window)
+            res = measure_uint8_channel(codes, s['zero_code'], k, self.rate(ch),
+                                        clip_lo=(CODE_MIN + 1 - s['zero_code']) * k,
+                                        clip_hi=(CODE_MAX - 1 - s['zero_code']) * k,
+                                        edges_n=edges_n, lsb=k)
         else:
             b = self.digital[ch]
             if window:
