@@ -70,11 +70,10 @@ def execute_request(
         shutdown_on_idle(session_state)
 
     recover_flag = bool(session_state.pop("recover_next", False))
-    if session_state.get("scope") is None:
-        session_state["scope"] = open_fast_session(scope_factory, recover_ep86=recover_flag)
-
-    scope = session_state["scope"]
     try:
+        if session_state.get("scope") is None:
+            session_state["scope"] = open_fast_session(scope_factory, recover_ep86=recover_flag)
+        scope = session_state["scope"]
         doc = handler(scope, list(args))
     except DscopeError as e:
         if classify_ep86_fault(e.message) == "ep86_halt":
