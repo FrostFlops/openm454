@@ -34,6 +34,9 @@ def test_loop_program_matches_the_hardware_verified_one():
     assert (regs[0x13] | regs[0x14] << 16) + 1 == 1280            # HORI_RWORDS = one 5120-byte packet
     assert regs[0x28] == 0x400 and regs[0x20] == 0x800            # folds 0: 0x100 x channels
     assert pl['packet_bytes'] == 5120 and pl['transfers_planned'] == 10 and pl['_geom']['need_bytes'] is None
+    assert pl['usb_packet_bytes'] == 5120 and pl['usb_packet_bytes'] % 1024 == 0
+    pl_unaligned = make_plan(['A1'], ['D0'], 10e6, 0.2)
+    assert pl_unaligned['packet_bytes'] == 225000 and pl_unaligned['usb_packet_bytes'] == 225280
     assert 'transfers' not in pl                                  # the run's acq.transfers is the depth actually used
     lay = packet.layout_from_regs(pl['_geom']['_regs'], rates={'analog': 50e3, 'digital': 50e3})
     assert lay.loop and lay.acq_words is None and lay.block_bytes == 320
