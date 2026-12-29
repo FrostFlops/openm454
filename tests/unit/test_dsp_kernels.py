@@ -64,3 +64,21 @@ def test_duty_from_edges_handles_empty_and_fall_led():
     assert duty_from_edges(np.array([10.0, 30.0]), np.array([]), 20.0) is None
     d = duty_from_edges(np.array([10.0, 30.0, 50.0]), np.array([25.0, 45.0]), 20.0, by_rise=False)
     assert abs(d - 25.0) < 1e-9
+
+
+def test_schmitt_crossings_chunk_boundary_parity():
+    """Verify slow ramps crossing the 4M-sample chunk boundary match measure.crossings() identically."""
+    zero_code, scale_v = 128.0, 8.0 / 235.0
+    codes = np.full(4_000_200, 50, dtype=np.uint8)
+    # Slow ramp spanning 3_999_995 .. 4_000_010 across the 4_000_000 boundary, then falling back
+    codes[3_999_995:4_000_010] = np.linspace(50, 210, 15, dtype=np.uint8)
+    codes[4_000_010:4_000_100] = 210
+    codes[4_000_100:4_000_115] = np.linspace(210, 50, 15, dtype=np.uint8)
+    vf = (codes.astype(np.float64) - zero_code) * scale_v
+    lo_thr = (90 - zero_code) * scale_v
+    hi_thr = (170 - zero_code) * scale_v
+
+    r_ref, f_ref = measure.crossings(vf, lo_thr, hi_thr)
+    r_c, f_c = schmitt_crossings(codes, lo_thr, hi_thr, is_codes=True, zero_code=zero_code, scale_v=scale_v)
+    assert np.allclose(r_c, r_ref, atol=1e-9)
+    assert np.allclose(f_c, f_ref, atol=1e-9)
