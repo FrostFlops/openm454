@@ -25,7 +25,7 @@ class Device:
         self.opened = False
 
     # ------------------------------------------------------------------ open
-    def open(self, reload_fpga=False, usb_reset=False):
+    def open(self, reload_fpga=False):
         """UsbDevice_Open order, with UsbDevice_Reopen's ForceAcquire(0) moved to the earliest safe point: right
         after HW_STATUS shows a configured FPGA, the device may still be running a capture that an earlier session
         left behind (error stop, killed process), so it is stopped before anything else is sent. An unconfigured
@@ -33,15 +33,10 @@ class Device:
 
         reload_fpga=True (`openm454 recover`): clear halted EP 0x86 bulk pipe (L2) and reset/reconfigure the FPGA
         even when it reports DONE, as the first write of the session: PROG_B low clears it exactly like a power-up,
-        then the verified bitstream is loaded.
-        usb_reset=True (`openm454 recover --usb-reset`): opt-in L4 port reset before version reads and reload."""
+        then the verified bitstream is loaded. It cannot help when the MCU no longer answers register reads."""
         t0 = time.time()
         t = self.t.open()
         info = self.info
-        if usb_reset:
-            rec_reset = run_recovery_plan(t, reload_fpga=True, clear_halt=False, usb_reset=True, log=t.log)
-            info['recovery'] = rec_reset
-            reload_fpga = True
         info['usb_speed'] = {3: 'high', 4: 'super', 5: 'super+'}.get(t.speed, str(t.speed))
         try:
             fw = t.read16(regs.FW_VERSION)
@@ -62,11 +57,7 @@ class Device:
         info['fpga_configured_now'] = False
         if reload_fpga:
             info['fpga_was_done'] = bool(status & 0x80)
-            rec_halt = run_recovery_plan(t, reload_fpga=True, clear_halt=True, usb_reset=False, log=t.log)
-            if 'recovery' in info:
-                info['recovery']['clear_halt'] = rec_halt['clear_halt']
-            else:
-                info['recovery'] = rec_halt
+            info['recovery'] = run_recovery_plan(t, reload_fpga=True, clear_halt=True, usb_reset=False, log=t.log)
             self.fpga_config()
             info['fpga_configured_now'] = True
         elif status & 0x80:

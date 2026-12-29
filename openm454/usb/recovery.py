@@ -1,15 +1,15 @@
-"""Four-tier non-invasive USB pipe / FPGA / port recovery FSM (L1).
+"""Three-tier non-invasive USB pipe / FPGA recovery FSM (L1).
 
 Recovery tiers:
   L1: ForceAcquire (W CTRL=0, 1 ms, W ACTION=4) in normal Device.open()
   L2: clearHalt(0x86) on halted/desynced bulk IN endpoint (in recover or post-EP86-error cleanup)
   L3: PROG_B pulse + verified FPGA bitstream reload (openm454 recover)
-  L4: Explicit opt-in USB port reset via resetDevice() + re-open (--usb-reset)
+
+Note: Calling libusb resetDevice() on M454 FX3 firmware 0x3110 leaves EP0 alive
+while breaking all Bulk endpoints (EP 0x02, 0x84, 0x86) with LIBUSB_ERROR_IO [-1]
+until physical replug (verified on hardware 2026-12-29), so usb_port_reset() refuses it.
 """
 from __future__ import annotations
-
-import threading
-import time
 
 import usb1
 
@@ -58,39 +58,12 @@ def clear_bulk_halt(handle, endpoints: tuple[int, ...] = (0x86,), log=None) -> d
 
 
 def usb_port_reset(transport, timeout_s: float = 3.0, log=None) -> dict[str, object]:
-    """Explicit opt-in L4 recovery: resetDevice() and reopen across SuperSpeed re-enumeration."""
-    if transport.h is None:
-        return {"reset": "skipped", "reopened": False}
-    waiter = threading.Event()
-    reopen_needed = False
-    try:
-        transport.h.resetDevice()
-        if log:
-            log("resetDevice() -> ok")
-        reopen_needed = True
-    except usb1.USBError as e:
-        reopen_needed = getattr(e, "value", None) in (
-            getattr(usb1, "ERROR_NO_DEVICE", -4),
-            getattr(usb1, "ERROR_NOT_FOUND", -5),
-        )
-        if log:
-            log(f"resetDevice() -> {e}")
-        if not reopen_needed:
-            raise
-    if reopen_needed:
-        transport.close()
-        deadline = time.monotonic() + timeout_s
-        last_err = None
-        while time.monotonic() < deadline:
-            waiter.wait(0.15)
-            try:
-                transport.open()
-                return {"reset": "ok", "reopened": True}
-            except (DscopeError, usb1.USBError, OSError) as e:
-                last_err = e
-        if last_err is not None:
-            raise last_err
-    return {"reset": "ok", "reopened": False}
+    """Refuse resetDevice(): M454 FX3 firmware 0x3110 breaks all bulk endpoints after port reset."""
+    raise DscopeError(
+        "UNSAFE_OPERATION",
+        "resetDevice() is disabled on DSCope M454 (it puts FX3 bulk endpoints EP 0x02/0x84/0x86 into LIBUSB_ERROR_IO)",
+        "run 'openm454 recover' (clearHalt + FPGA reload); if EP0/EP2 still fails, physically unplug and replug",
+    )
 
 
 def verify_aligned_transfer(pkt_bytes: int, repeat: bool = False) -> int:
@@ -109,14 +82,14 @@ def run_recovery_plan(
     usb_reset: bool = False,
     log=None,
 ) -> dict[str, object]:
-    """Execute bounded USB recovery without side effects on healthy open()."""
+    """Execute safe L2/L3 USB recovery without side effects on healthy open()."""
+    if usb_reset:
+        usb_port_reset(transport, log=log)
     report: dict[str, object] = {
         "reload_fpga": bool(reload_fpga),
         "usb_reset": None,
         "clear_halt": {},
     }
-    if usb_reset:
-        report["usb_reset"] = usb_port_reset(transport, log=log)
     if clear_halt and transport.h is not None:
         report["clear_halt"] = clear_bulk_halt(transport.h, (0x86,), log=log)
     return report
