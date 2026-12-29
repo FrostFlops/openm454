@@ -47,6 +47,7 @@ import usb1
 from . import regs
 from .errors import DscopeError
 from .transport import HINT_REOPEN, HINT_USBFS, usbfs_memory_mb
+from .usb.recovery import classify_ep86_fault, clear_bulk_halt
 
 HEAD_BYTES = 4096
 MIB = 1024 * 1024
@@ -573,10 +574,12 @@ class Engine:
         return None
 
     def _stop_error(self, cap, why):
-        """DSWave error stop: send nothing; take the reads back; the session stays failed."""
+        """DSWave error stop: send nothing to vendor registers; take the reads back; clear halted bulk IN if needed."""
         t = self.t
         t.fail(why)
         self._stopping = True
         t.running = False
-        self._cancel_and_wait()
+        drained = self._cancel_and_wait()
+        if drained and not t.stale and classify_ep86_fault(why) == 'ep86_halt':
+            clear_bulk_halt(t.h, (EP_DATA,), log=t.log)
         cap.stop, cap.error = 'error', why
