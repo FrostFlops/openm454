@@ -372,7 +372,7 @@ log on stderr), `--json` (accepted, output is always JSON).
 | `selftest` | verify the scope ([Self-test](https://github.com/FrostFlops/openm454#self-test)) | `--quick`, `--no-awg`, `--fixture file\|standard` |
 | `setup` | where the FPGA bitstream comes from; `--dswave <folder>` records DSWave's folder once (no USB) | `--dswave` |
 | `release` | make sure the device is idle and released | |
-| `recover` | reset and reload the FPGA of a hung scope, like a power-up (a scope that does not answer register reads still needs a replug) | |
+| `recover` | clear a halted data endpoint, then reset and reload the FPGA of a hung scope, like a power-up (a scope that does not answer register reads still needs a replug) | |
 | `stop` | ask a running `watch` / `stream` / `log` (e.g. in the background) to stop cleanly | |
 | `debug` | maintenance: `regs-read`, `regs-write` (same safety policy), `plan` (print the register program for capture options without touching the device) | |
 
@@ -1041,6 +1041,18 @@ In Windows PowerShell, an npm-installed `claude` runs through a `.ps1` wrapper t
 `"--env=OPENM454_DSWAVE=<folder>"` with no separator, or run the command in cmd. Restart Claude afterwards. Each tool call runs one CLI command in a child process,
 so the scope is opened and released per call, a hang never blocks the server, and every rule of the CLI applies.
 
+`info`, `capture` and `awg` calls share one resident child process, which starts with the first of them and ends after
+10 idle minutes. It saves the Python start and the first USB enumeration of every later call, and still releases the
+scope after each command, so DSWave and other openm454 processes can use it in between. Measured on a PC where one
+USB device does not answer the enumeration (5 s): 7.2 s for a cold 1 ms capture, 1.7 s from the second call on.
+`tests/bench_session_latency.py` measures it on yours. Environment variables (given at registration, as above):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OPENM454_MCP_WORKER` | `1` | `0`: a new process for every call |
+| `OPENM454_WORKER_IDLE_S` | `600` | idle seconds after which the resident process ends |
+| `OPENM454_WORKER_HOLD_S` | `0` | above 0: keep the scope open this many seconds after a command (0.19 s per capture above). Until then DSWave and every other openm454 process get `BUSY` |
+
 11 tools:
 
 | Tool | Runs | Key arguments (defaults) |
@@ -1079,7 +1091,7 @@ CLI commands with no MCP tool:
 | `watch` | prints one JSON line per capture over many captures (20 by default, or until `--count` / `--for` / `--stop-when` / `openm454 stop`), which does not fit one request and one reply; use `record_start` with `mode: "stream"`, or call `capture` repeatedly |
 | `setup` | one-time configuration of where DSWave is; run it once in a terminal: every later tool call reads the saved path (`state/dswave.json`) |
 | `bench` | maintenance: measures this PC's USB readout speed, which `log` uses |
-| `recover` | resets and reloads the FPGA of a hung scope; kept a deliberate CLI step |
+| `recover` | clears a halted data endpoint and reloads the FPGA of a hung scope; kept a deliberate CLI step |
 | `debug` | raw register access, deliberately not exposed to agents |
 | `stop` | `record_stop` uses it internally |
 | `cal` | the calibration file is managed in a terminal (`cal template`, `cal import`); the tools only apply it with `cal: true` |

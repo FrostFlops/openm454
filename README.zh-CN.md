@@ -198,7 +198,7 @@ OPENM454_TIMING=gap=0.005,quiet=0.005,setup=0.002,submit=0.005   # 35 ms per cap
 | `selftest` | 验证示波器(见[自检](#自检)) | `--quick`、`--no-awg`、`--fixture file\|standard` |
 | `setup` | FPGA 比特流从哪里来;`--dswave <folder>` 一次性记录 DSWave 的文件夹(不用 USB) | `--dswave` |
 | `release` | 确保设备空闲并已释放 | |
-| `recover` | 复位并重新加载挂起示波器的 FPGA,相当于重新上电(对寄存器读取无响应的示波器仍需重新插拔) | |
+| `recover` | 清除数据端点的挂起状态,然后复位并重新加载挂起示波器的 FPGA,相当于重新上电(对寄存器读取无响应的示波器仍需重新插拔) | |
 | `stop` | 请求正在运行的 `watch` / `stream` / `log`(例如在后台)干净地停止 | |
 | `debug` | 维护用:`regs-read`、`regs-write`(同样的安全策略)、`plan`(打印某组 capture 选项对应的寄存器程序,不接触设备) | |
 
@@ -613,6 +613,14 @@ claude mcp add -s user openm454 -e "OPENM454_DSWAVE=<folder>" -- openm454-mcp
 
 在 Windows PowerShell 中,通过 npm 安装的 `claude` 经由一个 `.ps1` 包装脚本运行,它会丢掉单独的 `--`,导致 "missing required argument"。请把分隔符写在引号里(`'--'`),调用 `claude.cmd`,使用不带分隔符的 `"--env=OPENM454_DSWAVE=<folder>"`,或者在 cmd 中运行该命令。之后请重启 Claude。每次工具调用在子进程中运行一条 CLI 命令,因此每次调用都会打开并释放示波器,挂起不会阻塞服务器,CLI 的所有规则都适用。
 
+`info`、`capture` 和 `awg` 调用共用一个常驻子进程:它随其中第一次调用启动,空闲 10 分钟后结束。它为之后的每次调用省去 Python 启动和首次 USB 枚举的时间,并且仍在每条命令之后释放示波器,所以 DSWave 和其他 openm454 进程可以在两次调用之间使用它。在一台有某个 USB 设备不应答枚举(5 s)的电脑上实测:冷启动的 1 ms 采集需 7.2 s,从第二次调用起为 1.7 s。可用 `tests/bench_session_latency.py` 在你的电脑上测量。环境变量(同上,在注册时给出):
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `OPENM454_MCP_WORKER` | `1` | `0`:每次调用都用新进程 |
+| `OPENM454_WORKER_IDLE_S` | `600` | 常驻进程空闲多少秒后结束 |
+| `OPENM454_WORKER_HOLD_S` | `0` | 大于 0:命令结束后继续占用示波器这么多秒(上述采集每次 0.19 s)。在此期间 DSWave 和其他所有 openm454 进程都会得到 `BUSY` |
+
 11 个工具:
 
 | 工具 | 运行 | 主要参数(默认值) |
@@ -640,7 +648,7 @@ claude mcp add -s user openm454 -e "OPENM454_DSWAVE=<folder>" -- openm454-mcp
 | `watch` | 在多次采集中每次输出一行 JSON(默认 20 次,或直到 `--count` / `--for` / `--stop-when` / `openm454 stop`),不适合"一次请求一次响应"的模式;请使用 `mode: "stream"` 的 `record_start`,或重复调用 `capture` |
 | `setup` | 一次性配置 DSWave 的位置;在终端中运行一次即可:之后每次工具调用都会读取保存的路径(`state/dswave.json`) |
 | `bench` | 维护:测量这台电脑的 USB 读出速度,`log` 会用到它 |
-| `recover` | 复位并重新加载挂起示波器的 FPGA;有意保留为 CLI 手动步骤 |
+| `recover` | 清除数据端点的挂起状态并重新加载挂起示波器的 FPGA;有意保留为 CLI 手动步骤 |
 | `debug` | 原始寄存器访问,有意不向智能体开放 |
 | `stop` | `record_stop` 内部使用它 |
 | `cal` | 校准文件在终端中管理(`cal template`、`cal import`);工具只在 `cal: true` 时应用它 |

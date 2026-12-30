@@ -76,6 +76,9 @@ PULSE), per analog channel n at 0x40 + 0x10·n: BASE, VERT, VOFF, VPWM, CROSS. F
    Recovery (`openm454 recover`): the same configuration with DONE = 1, still as the
    first write of the session. The PROG_B pulse clears the FPGA as at power-up. Verified on hardware: open
    0.86 s, security passes again, selftest passes after it. The AWG output is **not** reset by it.
+   Before it the driver clears a halt of EP 0x86 (standard CLEAR_FEATURE; checked on Windows and Linux). The engine
+   does the same after a run that ended with an EP 0x86 transfer error, once every read is back: on Linux a run after
+   an OVERFLOW failed without it and passed with it (fault injected, 2026-12-29, PR #14).
 4. Wait 100 ms, R 0xF1 (>= 0x3100).
 5. Security handshake (§5).
 6. R 0xFA ext 0..3 (probe ratio), read calibration: 8 x (W 0xFB = 0x40·i, R 0xFB 64 bytes) = EEPROM 0x000-0x1FF.
@@ -225,7 +228,9 @@ Implementation (with the RVAs): `openm454/acquire.py`.
    (non-roll) head arrives only after the whole record has been acquired, so trigger waits must include the record
    time.
 9. If the controller stops answering 0xB2 reads, nothing on the host recovers it: pipe resets and device resets
-   don't help, and DSWave has no reset path. Recovery is a power cycle (replug). `openm454 recover` (§4) needs
+   don't help, and DSWave has no reset path. A USB port reset (`libusb_reset_device`) makes it worse even on a healthy
+   scope: EP 0x02, 0x84 and 0x86 fail with I/O errors until a replug (firmware 0x3110, Linux, 2026-12-29); the driver
+   refuses it. Recovery is a power cycle (replug). `openm454 recover` (§4) needs
    working register reads, so it can only help when the FPGA side is stuck but the controller still answers; it
    has not yet been tried on a hung device.
 10. **(hardware, 2026-10-31)** With the rules above, the driver ran the configuration that wedged the old engine
