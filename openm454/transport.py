@@ -60,6 +60,25 @@ def usbfs_memory_mb(path=USBFS_MEMORY):
         return None
 
 
+_KEPT = {'on': False, 'ctx': None, 'list': None}      # the resident worker keeps one libusb context, never the device
+
+
+def keep_context(on):
+    """on: the libusb context outlives close() and is used by the next open(). The first enumeration in a context asks
+    every USB device on the PC (5 s when one does not answer); later ones take milliseconds as long as the first list is
+    referenced (libusb caches only referenced devices). A list entry is no open device: nothing is claimed."""
+    _KEPT['on'] = bool(on)
+    if not on:
+        _drop_context()
+
+
+def _drop_context():
+    ctx, _KEPT['ctx'], _KEPT['list'] = _KEPT['ctx'], None, None
+    if ctx is not None:
+        with contextlib.suppress(Exception):
+            ctx.close()
+
+
 class Transport:
     def __init__(self):
         self.ctx = None
@@ -83,9 +102,26 @@ class Transport:
     def open(self):
         if os.environ.get('OPENM454_NO_USB'):          # set by tests / CI: never touch a real scope
             raise DscopeError('NOT_FOUND', 'USB access is disabled (OPENM454_NO_USB is set)')
-        self.ctx = usb1.USBContext()
-        self.ctx.open()
+        reused = _KEPT['ctx'] is not None
         try:
+            return self._open()
+        except DscopeError:
+            if not reused:
+                raise
+            self.close()                     # a kept context may hold a device that was replugged: once more, fresh
+            _drop_context()
+            return self._open()
+
+    def _open(self):
+        self.ctx = _KEPT['ctx']
+        if self.ctx is None:
+            self.ctx = usb1.USBContext()
+            self.ctx.open()
+            if _KEPT['on']:
+                _KEPT['ctx'] = self.ctx
+        try:
+            if self.ctx is _KEPT['ctx']:
+                _KEPT['list'] = self.ctx.getDeviceList(skip_on_error=True)
             dev = self.ctx.getByVendorIDAndProductID(VID, PID, skip_on_error=True)
         except usb1.USBError as e:
             raise DscopeError('USB_ERROR', 'USB enumeration failed: %s' % e)
@@ -132,8 +168,11 @@ class Transport:
                     self.h.close()
                 self.h = None
             if self.ctx is not None:
-                with contextlib.suppress(Exception):
-                    self.ctx.close()
+                if self.ctx is not _KEPT['ctx']:
+                    with contextlib.suppress(Exception):
+                        self.ctx.close()
+                elif self.failed:
+                    _drop_context()          # after a device error the next open starts from scratch
                 self.ctx = None
         finally:
             self.lock.release()
@@ -151,6 +190,9 @@ class Transport:
                 with contextlib.suppress(Exception):
                     detach()
         _ABANDONED.append((self.h, self.ctx, list(self.stale_transfers)))
+        if self.ctx is _KEPT['ctx']:
+            _ABANDONED.append(_KEPT['list'])
+            _KEPT['ctx'] = _KEPT['list'] = None
         self.h = self.ctx = None
 
     # ---------------------------------------------------------------- raw control

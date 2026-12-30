@@ -1,10 +1,20 @@
-"""Idle-timeout warm session worker and JSON-lines IPC client (L2).
+"""A resident CLI process for the MCP server: the process stays, the scope does not.
 
-Strict dependency layering: depends only on L1 (usb.recovery, dsp.fast_measure)
-and receives concrete Scope/CLI handlers via dependency injection from L3.
+A cold `openm454 capture` pays for the Python start, the imports and the first USB enumeration (libusb asks every device
+on the PC, 5 s when one of them does not answer) before it talks to the scope. The worker pays that once. It runs
+cli.main() for every request, so checks, watchdog, messages and exit paths are those of the command line, and it
+releases the scope after every command as the command line does. Only with hold_s > 0 (opt-in) does it keep the scope
+open for that long after a command; until then DSWave and every other openm454 process get BUSY.
+
+Protocol: JSON lines over private copies of stdin / stdout. Request {"id", "args"} or {"id", "release": true}; answers
+{"id", "doc"} for every JSON document the command prints, then {"id", "end": exit code}. fd 0 of the worker is the null
+device (a child process that inherits a pipe another thread is reading hangs on Windows) and fd 1 is stderr, so
+nothing a command or a library prints can be taken for an answer.
 """
 from __future__ import annotations
 
+import collections
+import gc
 import json
 import os
 import queue
@@ -12,254 +22,248 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
 
-from ..dsp.fast_measure import measure_uint8_channel
-from ..errors import DscopeError
-from ..usb.recovery import classify_ep86_fault, run_recovery_plan
-
-_FATAL_CODES = frozenset({"DEVICE_ERROR", "USB_ERROR", "TIMEOUT_WATCHDOG", "BUSY", "PROTOCOL_ERROR"})
+STOP_GRACE_S = 15.0           # after max_wall: time for the command's own watchdog to stop the scope and answer
 
 
-def lease_expired(last_ts: float | None, now_ts: float, idle_s: float) -> bool:
-    """Return True when the warm session has been idle for at least `idle_s` seconds."""
-    if last_ts is None or idle_s < 0:
-        return False
-    return (now_ts - last_ts) >= idle_s
+# --------------------------------------------------------------------------------------------- the worker process
+class Hold:
+    """The scope kept open between two commands (hold_s > 0). cli.main() takes it and gives it back."""
+
+    def __init__(self, hold_s):
+        self.hold_s, self.scope, self.until = float(hold_s), None, 0.0
+
+    def take(self):
+        scope, self.scope = self.scope, None
+        return scope
+
+    def keep(self, scope):
+        self.scope, self.until = scope, time.monotonic() + self.hold_s
+
+    def left(self):
+        """Seconds until the held scope must be released; None when none is held."""
+        return None if self.scope is None else max(0.0, self.until - time.monotonic())
+
+    def release(self):
+        scope = self.take()
+        if scope is not None:
+            scope.close()
 
 
-def open_fast_session(scope_factory, *, recover_ep86: bool = False):
-    """Open a fresh Scope-shaped session, optionally running L2 clearHalt recovery."""
-    scope = scope_factory()
-    scope.open()
-    if recover_ep86 and getattr(scope, "dev", None) is not None:
-        run_recovery_plan(scope.dev.t, reload_fpga=False, clear_halt=True, usb_reset=False)
-    return scope
+def private_stdio():
+    """-> (requests, answers): private text streams on the inherited stdin / stdout, which are then replaced."""
+    r, w = os.dup(0), os.dup(1)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return os.fdopen(r, 'r', encoding='utf-8'), os.fdopen(w, 'w', encoding='utf-8', newline='\n')
 
 
-def shutdown_on_idle(session_state: dict[str, Any]) -> bool:
-    """Close and clear the warm session if currently open."""
-    scope = session_state.pop("scope", None)
-    session_state["last_ts"] = None
-    if scope is None:
-        return False
-    try:
-        scope.close()
-    except (DscopeError, OSError, RuntimeError):
-        pass
-    return True
+def serve(requests, answers, hold_s=0.0, main=None):
+    """Run the requests until EOF. main: cli.main (tests pass their own)."""
+    from . import _sink
+    if main is None:
+        from ..cli import main
+    from .. import transport
+    transport.keep_context(True)
+    hold = Hold(hold_s) if hold_s > 0 else None
+    q = queue.Queue()
 
-
-def summarize_uint8_fast(codes, zero_code: float, scale_v: float, rate: float) -> dict[str, Any]:
-    """Quick L1 uint8 channel summary helper exported for worker callers."""
-    return measure_uint8_channel(codes, zero_code, scale_v, rate, lsb=scale_v)
-
-
-def execute_request(
-    session_state: dict[str, Any],
-    scope_factory,
-    handler,
-    args: list[str],
-    *,
-    idle_s: float = 15.0,
-    now_fn=time.monotonic,
-) -> dict[str, Any]:
-    """Execute one request against a warm session, reopening if missing or lease-expired."""
-    now = now_fn()
-    if session_state.get("scope") is not None and lease_expired(session_state.get("last_ts"), now, idle_s):
-        shutdown_on_idle(session_state)
-
-    recover_flag = bool(session_state.pop("recover_next", False))
-    try:
-        if session_state.get("scope") is None:
-            session_state["scope"] = open_fast_session(scope_factory, recover_ep86=recover_flag)
-        scope = session_state["scope"]
-        doc = handler(scope, list(args))
-    except DscopeError as e:
-        if classify_ep86_fault(e.message) == "ep86_halt":
-            session_state["recover_next"] = True
-        shutdown_on_idle(session_state)
-        return {"ok": False, "cmd": args[0] if args else "", "error": e.to_dict()}
-
-    session_state["last_ts"] = now_fn()
-    if isinstance(doc, dict) and not doc.get("ok", True):
-        err = doc.get("error") or {}
-        if err.get("code") in _FATAL_CODES:
-            if classify_ep86_fault(err.get("message")) == "ep86_halt":
-                session_state["recover_next"] = True
-            shutdown_on_idle(session_state)
-    return doc
-
-
-def run_worker_loop(
-    scope_factory,
-    handler,
-    *,
-    idle_s: float = 15.0,
-    stdin=None,
-    stdout=None,
-) -> int:
-    """Serve JSON-line requests from `stdin` on a warm session until EOF, release, or idle timeout."""
-    in_stream = sys.stdin if stdin is None else stdin
-    out_stream = sys.stdout if stdout is None else stdout
-    req_q: queue.Queue[str | None] = queue.Queue()
-    state: dict[str, Any] = {"scope": None, "last_ts": None}
-
-    def _reader() -> None:
+    def read():
         try:
-            for line in in_stream:
-                req_q.put(line)
-        finally:
-            req_q.put(None)
+            for line in requests:
+                q.put(line)
+        except (OSError, ValueError):
+            pass
+        q.put(None)
+    threading.Thread(target=read, daemon=True).start()
 
-    threading.Thread(target=_reader, daemon=True).start()
+    def answer(rid, **kw):
+        answers.write(json.dumps({'id': rid, **kw}, separators=(',', ':')) + '\n')
+        answers.flush()
+
     try:
         while True:
-            timeout = idle_s if (state.get("scope") is not None and idle_s > 0) else None
             try:
-                raw = req_q.get(timeout=timeout)
+                line = q.get(timeout=hold.left() if hold else None)
             except queue.Empty:
-                shutdown_on_idle(state)
-                break
-            if raw is None:
-                break
-            text = raw.strip()
-            if not text:
+                hold.release()
                 continue
-            try:
-                msg = json.loads(text)
-            except ValueError as e:
-                doc = {"ok": False, "error": {"code": "INTERNAL", "message": f"bad worker json: {e}"}}
-                out_stream.write(json.dumps(doc) + "\n")
-                out_stream.flush()
-                continue
-            if msg.get("cmd") == "__release__":
-                shutdown_on_idle(state)
-                out_stream.write(json.dumps({"ok": True, "released": True}) + "\n")
-                out_stream.flush()
-                break
-            args = msg.get("args") or []
-            doc = execute_request(state, scope_factory, handler, args, idle_s=idle_s)
-            out_stream.write(json.dumps(doc) + "\n")
-            out_stream.flush()
-    finally:
-        shutdown_on_idle(state)
-    return 0
-
-
-class WorkerClient:
-    """Subprocess client keeping a warm session worker alive until idle timeout or explicit release."""
-
-    def __init__(
-        self,
-        cmd_argv: list[str],
-        *,
-        env: dict[str, str] | None = None,
-        idle_s: float = 15.0,
-    ) -> None:
-        self.cmd_argv = list(cmd_argv)
-        self.env = dict(os.environ if env is None else env)
-        self.idle_s = idle_s
-        self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
-        self._line_q: queue.Queue[str | None] | None = None
-        self._reader_thread: threading.Thread | None = None
-
-    def _ensure_proc(self) -> subprocess.Popen[str]:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
-        kw: dict[str, Any] = {}
-        if os.name == "nt":
-            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.Popen(
-            self.cmd_argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            env=self.env,
-            **kw,
-        )
-        q: queue.Queue[str | None] = queue.Queue()
-
-        def _pump() -> None:
-            assert proc.stdout is not None
-            try:
-                for line in proc.stdout:
-                    q.put(line)
-            finally:
-                q.put(None)
-
-        t = threading.Thread(target=_pump, daemon=True)
-        t.start()
-        self._proc = proc
-        self._line_q = q
-        self._reader_thread = t
-        return proc
-
-    def is_alive(self) -> bool:
-        with self._lock:
-            return self._proc is not None and self._proc.poll() is None
-
-    def call(self, args: list[str], max_wall: float) -> dict[str, Any]:
-        """Send one command to the warm worker subprocess and return its JSON response."""
-        with self._lock:
-            proc = self._ensure_proc()
-            assert proc.stdin is not None and self._line_q is not None
-            payload = json.dumps({"args": list(args), "max_wall": max_wall}) + "\n"
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except BrokenPipeError:
-                self._cleanup_proc_locked(kill=False)
-                proc = self._ensure_proc()
-                assert proc.stdin is not None and self._line_q is not None
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            try:
-                line = self._line_q.get(timeout=max_wall)
-            except queue.Empty as exc:
-                self._cleanup_proc_locked(kill=True)
-                raise TimeoutError(f"worker command {args[0] if args else ''} timed out after {max_wall} s") from exc
             if line is None:
-                rc = proc.wait(timeout=2.0)
-                err = proc.stderr.read() if proc.stderr is not None else ""
-                self._cleanup_proc_locked(kill=False)
-                raise RuntimeError(f"worker exited (code {rc}) without a result: {err.strip()[-300:]}")
-            return json.loads(line)
+                return 0
+            req = json.loads(line)
+            rid, code = req['id'], 0
+            if req.get('release'):
+                if hold:
+                    hold.release()
+            else:
+                _sink.put = lambda doc: answer(rid, doc=doc)       # the watchdog thread answers through it too
+                try:
+                    code = main(list(req['args']), hold=hold)
+                except SystemExit as e:                            # argparse: the usage is on stderr
+                    code = e.code if isinstance(e.code, int) else 2
+                finally:
+                    _sink.put = None
+            answer(rid, end=code)
+            gc.collect()              # figures and captures are reference cycles: free them now, not some calls later
+    finally:
+        if hold:
+            hold.release()
+        transport.keep_context(False)
 
-    def release(self, timeout_s: float = 2.0) -> None:
-        """Ask the worker to release the scope and exit cleanly."""
-        with self._lock:
+
+def worker_main(hold_s=0.0):
+    requests, answers = private_stdio()
+    return serve(requests, answers, hold_s)
+
+
+# --------------------------------------------------------------------------------------------- the MCP server's side
+class WorkerClient:
+    """Starts the worker on the first call, ends it after idle_s without one (or on close()).
+
+    The worker never ends by itself between two calls, so a request cannot meet a worker that is just leaving. A command
+    is never killed: past max_wall + grace the worker is left to its own watchdog, which stops the scope."""
+
+    def __init__(self, argv, env=None, idle_s=600.0, grace_s=STOP_GRACE_S):
+        self.argv, self.env, self.idle_s, self.grace_s = list(argv), env, idle_s, grace_s
+        self._lock = threading.Lock()
+        self._proc = self._q = self._err = self._timer = None
+        self._id = 0
+
+    # ---------------------------------------------------------------- process
+    def _start(self):
+        kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}
+        p = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=self.env, **kw)
+        q, err = queue.Queue(), collections.deque(maxlen=40)
+
+        def pump():
+            for line in p.stdout:
+                q.put(line)
+            q.put(None)
+
+        def drain():                                 # always read: a full pipe would block the command
+            for line in p.stderr:
+                err.append(line)
+        for f in (pump, drain):
+            threading.Thread(target=f, daemon=True).start()
+        self._proc, self._q, self._err = p, q, err
+
+    def _send(self, **req):
+        """-> the request's id. A worker that died since the last call is replaced: it never saw the request."""
+        self._id += 1
+        data = (json.dumps({'id': self._id, **req}) + '\n').encode()
+        for last in (False, True):
             if self._proc is None or self._proc.poll() is not None:
-                self._cleanup_proc_locked(kill=False)
-                return
-            assert self._proc.stdin is not None and self._line_q is not None
+                self._forget()
+                self._start()
             try:
-                self._proc.stdin.write(json.dumps({"cmd": "__release__"}) + "\n")
+                self._proc.stdin.write(data)
                 self._proc.stdin.flush()
-                self._line_q.get(timeout=timeout_s)
-            except (BrokenPipeError, OSError, queue.Empty):
-                pass
-            self._cleanup_proc_locked(kill=False, wait_s=timeout_s)
+                return self._id
+            except OSError:                          # BrokenPipeError, or EINVAL on Windows
+                self._forget()
+                if last:
+                    raise
 
-    def _cleanup_proc_locked(self, *, kill: bool, wait_s: float = 1.0) -> None:
-        proc, self._proc = self._proc, None
-        self._line_q = None
-        self._reader_thread = None
-        if proc is None:
-            return
-        if proc.stdin is not None:
+    def _forget(self):
+        """Close our end: the worker ends when it is idle, or after the command it is still running."""
+        p, self._proc = self._proc, None
+        if p is not None:
             try:
-                proc.stdin.close()
+                p.stdin.close()
             except OSError:
                 pass
-        if kill and proc.poll() is None:
-            proc.kill()
+        return p
+
+    # ---------------------------------------------------------------- calls
+    def _answers(self, rid, deadline):
+        """The request's documents, until its end line or the worker's death. -> (docs, exit code or None)"""
+        docs = []
+        while True:
+            line = self._q.get(timeout=max(0.0, deadline - time.monotonic()))
+            if line is None:
+                p = self._forget()
+                try:
+                    code = p.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    code = None
+                return docs, code
+            a = json.loads(line)
+            if a.get('id') != rid:
+                continue
+            if 'end' in a:
+                return docs, a['end']
+            docs.append(a['doc'])
+
+    def call(self, args, max_wall):
+        """Run one CLI command -> its last JSON document. TimeoutError: no answer within max_wall + grace_s.
+        RuntimeError: the command ended without one."""
+        with self._lock:
+            self._stop_timer()
+            try:
+                rid = self._send(args=list(args))
+                try:
+                    docs, code = self._answers(rid, time.monotonic() + max_wall + self.grace_s)
+                except queue.Empty:
+                    p = self._forget()
+                    raise TimeoutError('process %d keeps the scope until its own watchdog stops it (BUSY until then)'
+                                       % p.pid) from None
+                docs = [d for d in docs if isinstance(d, dict) and 'ok' in d]
+                if not docs:
+                    time.sleep(0.05)                 # let the drain thread catch the last lines
+                    err = b''.join(self._err).decode('utf-8', 'replace').strip().splitlines()[-3:]
+                    raise RuntimeError('ended (exit %s) without a result: %s' % (code, ' | '.join(err)))
+                return docs[-1]
+            finally:
+                self._start_timer()
+
+    def release(self):
+        """Make a worker that holds the scope (hold_s > 0) give it up; it stays resident."""
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._answers(self._send(release=True), time.monotonic() + 5.0)
+                except (OSError, queue.Empty):
+                    self._forget()
+
+    def alive(self):
+        p = self._proc
+        return p is not None and p.poll() is None
+
+    # ---------------------------------------------------------------- end
+    def _stop_timer(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _start_timer(self):
+        if self._proc is None:
+            return
+        t = threading.Timer(self.idle_s, lambda: self._expire(t))
+        t.daemon = True
+        self._timer = t
+        t.start()
+
+    def _expire(self, timer):
+        with self._lock:
+            if self._timer is timer:                 # no call since: end it
+                self._timer = None
+                self._forget()
+
+    def close(self, wait=5.0):
+        """End the worker. One that is still running a command finishes (or is stopped by its watchdog) first."""
+        if not self._lock.acquire(timeout=1.0):
+            return                                   # a call is in progress: the worker sees EOF when we exit
         try:
-            proc.wait(timeout=wait_s)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=1.0)
+            self._stop_timer()
+            p = self._forget()
+        finally:
+            self._lock.release()
+        if p is not None:
+            try:
+                p.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                pass

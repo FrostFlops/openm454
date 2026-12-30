@@ -455,27 +455,54 @@ def test_values_starting_with_a_dash_reach_the_cli():
     assert ns.offset == '-0.5V'
 
 
-def test_cli_routes_warmable_commands_to_worker_and_releases(monkeypatch):
+def test_info_capture_and_awg_go_to_the_resident_worker(monkeypatch):
     monkeypatch.delenv('OPENM454_NO_USB', raising=False)
-    monkeypatch.setenv('OPENM454_MCP_WORKER', '1')
-    cli = M.Cli()
+    monkeypatch.delenv('OPENM454_MCP_WORKER', raising=False)
+    monkeypatch.delenv('OPENM454_WORKER_HOLD_S', raising=False)
     calls = []
 
-    class _FakeWorker:
+    class FakeWorker:
+        error = None
+
         def call(self, args, max_wall):
-            calls.append(('call', args, max_wall))
+            calls.append(args[0])
+            if self.error:
+                raise self.error
             return {'ok': True, 'cmd': args[0]}
 
         def release(self):
-            calls.append(('release',))
+            calls.append('release')
 
-    cli._worker = _FakeWorker()
-    assert cli.run(['info'], 10.0)['cmd'] == 'info'
-    assert cli.run(['capture', '-c', 'A0'], 10.0)['cmd'] == 'capture'
-    assert cli.run(['awg', 'set', '--wave', 'sine'], 10.0)['cmd'] == 'awg'
-    assert [c[0] for c in calls] == ['call', 'call', 'call']
-    cli._can_warm(['release'])
+        def close(self):
+            calls.append('close')
+
+    class Cold(Exception):
+        pass
+
+    def cold(*a):
+        raise Cold
+    cli = M.Cli()
+    assert cli._worker is not None and not cli._worker.alive()          # started by the first call only
+    cli._worker = FakeWorker()
+    monkeypatch.setattr(cli, '_popen', cold)
+    for args in (['info'], ['capture', '-c', 'A0'], ['awg', 'set', '--wave', 'sine'], ['awg', 'status']):
+        assert cli.run(args, 10.0)['cmd'] == args[0]
+    assert calls == ['info', 'capture', 'awg', 'awg']
+    for args in (['recover'], ['selftest'], ['analyze', 'x.npz'], ['log', '--plan']):
+        with pytest.raises(Cold):
+            cli.run(args, 10.0)
+    assert len(calls) == 4                                              # nothing to release: the scope is free
+    cli._hold_s = 5.0
+    with pytest.raises(Cold):
+        cli.run(['recover'], 10.0)
+    assert calls[4:] == ['release']
+    FakeWorker.error = TimeoutError('process 1 keeps the scope')
+    with pytest.raises(M.ToolError) as e:
+        cli.run(['capture'], 10.0)
+    assert e.value.doc['error']['code'] == 'TIMEOUT_WATCHDOG'
     monkeypatch.setenv('OPENM454_NO_USB', '1')
     assert not cli._can_warm(['info'])
-    cli.release_worker()
-    assert calls[-1] == ('release',)
+    cli.close_worker()
+    assert calls[-1] == 'close'
+    monkeypatch.setenv('OPENM454_MCP_WORKER', '0')
+    assert M.Cli()._worker is None and M.Cli(['x'])._worker is None

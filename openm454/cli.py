@@ -14,6 +14,7 @@ import traceback
 from .errors import DscopeError
 
 from .paths import ROOT
+from .session import _sink
 DEFAULT_OUT = os.path.join(ROOT, 'captures')
 STOP_REQUEST = os.path.join(ROOT, 'state', 'stop.request')
 STREAM_MIN_RATE = 100e3          # default stream rate floor (samples/s per channel) when --samples/--rate are not given
@@ -68,6 +69,9 @@ def _emit(obj, owner=None):
     """Print one JSON document/line. After the watchdog has taken over the output, the main thread prints nothing."""
     with _OUT['lock']:
         if _OUT['owner'] is not None and _OUT['owner'] != owner:
+            return
+        if _sink.put is not None:            # in the MCP server's resident worker
+            _sink.put(obj)
             return
         sys.stdout.write(json.dumps(obj, ensure_ascii=True, separators=(',', ':')) + '\n')
         sys.stdout.flush()
@@ -393,8 +397,8 @@ def build_parser():
     ci.add_argument('--bind', action='store_true',
                     help='record the connected unit in the file (opens the scope): it is then refused on another unit')
     sub.add_parser('release', help='make sure the device is idle and released')
-    sub.add_parser('recover', help='clear EP 0x86 halt and reload the FPGA (like a power-up) when the scope hangs; '
-                                   'a scope whose bulk/control endpoints do not recover still needs a replug')
+    sub.add_parser('recover', help='clear a halted EP 0x86 and reload the FPGA (like a power-up) when the scope '
+                                   'hangs; one that does not answer register reads still needs a replug')
     sub.add_parser('stop', help='ask a running watch/stream/log (e.g. started in the background) to stop cleanly; '
                                 'never kill those processes')
     d = sub.add_parser('debug', help='maintenance only (not for experiments)')
@@ -986,11 +990,11 @@ def cmd_bench(args, scope=None):
     _emit(res)
 
 
-def cmd_awg(args, scope, emit=True):
+def cmd_awg(args, scope):
     from .units import si
     if args.awg_cmd == 'off':
-        res = {'ok': True, 'cmd': 'awg', 'awg': scope.awg_off()}
-    elif args.awg_cmd in ('sweep', 'burst', 'mod'):
+        _emit({'ok': True, 'cmd': 'awg', 'awg': scope.awg_off()}); return
+    if args.awg_cmd in ('sweep', 'burst', 'mod'):
         lv = dict(high=si(args.high, 'V', '--high'), low=si(args.low, 'V', '--low'), duty=si(args.duty, None, '--duty'),
                   cal=args.cal)
         if args.awg_cmd == 'sweep':
@@ -1004,26 +1008,23 @@ def cmd_awg(args, scope, emit=True):
                                     args.mod_wave, si(args.mod_freq, 'Hz', '--mod-freq'), si(args.depth, None, '--depth'),
                                     si(args.deviation, 'Hz', '--deviation') if args.deviation else None,
                                     si(args.hop, 'Hz', '--hop') if args.hop else None, lv['duty'], cal=args.cal)
-        res = {'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True}
-    elif args.awg_cmd == 'dc':
-        res = {'ok': True, 'cmd': 'awg', 'awg': scope.awg_dc(si(args.level, 'V', '--level'), cal=args.cal),
-               'persists_after_exit': True}
-    elif args.awg_cmd == 'status':
-        res = {'ok': True, 'cmd': 'awg', 'awg': scope.awg_status(),
-               'note': 'last state set by openm454 (device is write-only)'}
+        _emit({'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True})
+        return
+    if args.awg_cmd == 'dc':
+        _emit({'ok': True, 'cmd': 'awg', 'awg': scope.awg_dc(si(args.level, 'V', '--level'), cal=args.cal),
+               'persists_after_exit': True})
+        return
+    if args.awg_cmd == 'status':
+        _emit({'ok': True, 'cmd': 'awg', 'awg': scope.awg_status(), 'note': 'last state set by openm454 (device is write-only)'}); return
+    if args.vpp is not None:
+        vpp = si(args.vpp, 'V', '--vpp'); dc = si(args.dc, 'V', '--dc') if args.dc else vpp / 2
+        high, low = dc + vpp / 2, dc - vpp / 2
     else:
-        if args.vpp is not None:
-            vpp = si(args.vpp, 'V', '--vpp'); dc = si(args.dc, 'V', '--dc') if args.dc else vpp / 2
-            high, low = dc + vpp / 2, dc - vpp / 2
-        else:
-            high = si(args.high, 'V', '--high') if args.high else 3.0
-            low = si(args.low, 'V', '--low') if args.low else 0.0
-        st = scope.awg_set(args.wave, si(args.freq, 'Hz', '--freq'), high, low, si(args.duty, None, '--duty'),
-                           si(args.phase, None, '--phase'), cal=args.cal)
-        res = {'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True}
-    if emit:
-        _emit(res)
-    return res
+        high = si(args.high, 'V', '--high') if args.high else 3.0
+        low = si(args.low, 'V', '--low') if args.low else 0.0
+    st = scope.awg_set(args.wave, si(args.freq, 'Hz', '--freq'), high, low, si(args.duty, None, '--duty'),
+                       si(args.phase, None, '--phase'), cal=args.cal)
+    _emit({'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True})
 
 
 def _awg_into(res, awg_st):
@@ -1190,7 +1191,8 @@ def _watchdog_fire(cmd, max_wall, scope, done, wait=5.0):
     os._exit(6)
 
 
-def main(argv=None):
+def main(argv=None, hold=None):
+    """hold (session.worker.Hold, opt-in): a scope kept open since the previous command, used and given back."""
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
@@ -1265,7 +1267,8 @@ def main(argv=None):
         _emit({'ok': False, 'cmd': args.cmd, 'error': {'code': 'INTERNAL', 'message': repr(e),
                                                          'trace': traceback.format_exc().splitlines()[-6:]}})
         return 1
-    scope = Scope(log=(lambda s: sys.stderr.write(s + '\n')) if args.verbose else None)
+    held = hold.take() if hold is not None else None
+    scope = held or Scope(log=(lambda s: sys.stderr.write(s + '\n')) if args.verbose else None)
     done = threading.Event()
     deadline = [time.time() + max_wall]
     if per_iter:
@@ -1283,9 +1286,10 @@ def main(argv=None):
     threading.Thread(target=watchdog, daemon=True).start()
 
     code = 0
-    stale = False
+    stale = good = False
     try:
-        scope.open(reload_fpga=args.cmd == 'recover')
+        if held is None:
+            scope.open(reload_fpga=args.cmd == 'recover')
         if args.cmd in ('watch', 'stream', 'log'):   # once this process holds the scope (a BUSY one must not clear
             _clear_stop_request()                    # a request meant for the run that holds it)
         try:
@@ -1317,10 +1321,14 @@ def main(argv=None):
                 code = 0 if res.get('ok') else 1
             elif args.cmd == 'debug':
                 _emit({'ok': True, 'cmd': 'debug', **scope.debug(args)})
+            good = True
         finally:
             dev = scope.dev
             stale = dev is not None and dev.t.stale
-            scope.close()
+            if hold is not None and good and dev is not None and not stale and not dev.t.failed:
+                hold.keep(scope)
+            else:
+                scope.close()
     except DscopeError as e:
         _emit({'ok': False, 'cmd': args.cmd, 'error': e.to_dict()})
         code = e.exit_code
@@ -1344,29 +1352,3 @@ def main(argv=None):
 
 if __name__ == '__main__':
     sys.exit(main())
-
-
-def dispatch_warm_command(scope, argv):
-    """Execute a warmable CLI command (info, capture, awg) on an already-open Scope and return its JSON dict."""
-    from . import timing
-    try:
-        timing.activate()
-        args = build_parser().parse_args(list(argv))
-        if args.cmd == 'info':
-            return {'ok': True, 'cmd': 'info', **scope.info()}
-        if args.cmd == 'capture':
-            _, res = cmd_capture(args, scope, emit=False)
-            return res
-        if args.cmd == 'awg':
-            return cmd_awg(args, scope, emit=False)
-        return {'ok': False, 'cmd': args.cmd,
-                'error': {'code': 'INVALID_ARG', 'message': f'command {args.cmd!r} is not warm-dispatchable'}}
-    except DscopeError as e:
-        return {'ok': False, 'cmd': argv[0] if argv else '', 'error': e.to_dict()}
-    except SystemExit as e:
-        return {'ok': False, 'cmd': argv[0] if argv else '',
-                'error': {'code': 'INVALID_ARG', 'message': f'bad CLI arguments (exit {e.code})'}}
-    except Exception as e:
-        return {'ok': False, 'cmd': argv[0] if argv else '',
-                'error': {'code': 'INTERNAL', 'message': repr(e),
-                          'trace': traceback.format_exc().splitlines()[-6:]}}
