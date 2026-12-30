@@ -28,56 +28,10 @@ def _r(x, n=5):
     return float('%.*g' % (n, x))
 
 
-def _mode_level(v, lo, hi):
-    sel = v[(v >= lo) & (v <= hi)]
-    if sel.size == 0:
-        return None
-    nb = 64
-    h, e = np.histogram(sel, bins=nb, range=(lo, hi) if hi > lo else None)
-    k = int(np.argmax(h))
-    # mean of samples inside the winning bin (sub-bin resolution)
-    inb = sel[(sel >= e[k]) & (sel <= e[k + 1])]
-    return float(inb.mean()) if inb.size else float((e[k] + e[k + 1]) / 2)
-
-
 def crossings(v, lo_thr, hi_thr):
     """Schmitt-trigger crossings. Returns (rise_idx_float, fall_idx_float) using linear interpolation
     at the midpoint threshold."""
     return schmitt_crossings(v, lo_thr, hi_thr, is_codes=False)
-
-
-def _fit_period(ref):
-    """Period in samples from a least-squares line through all reference edges (edge index -> position). An edge
-    faster than the sample interval is placed to about +-0.5 sample only; the fit averages that over every edge
-    instead of resting on the first and the last one (measured on the generator at 80 samples per period over 50
-    periods: +-150 ppm -> +-18 ppm). The opposite edges are left out: a drifting duty cycle would bias the period."""
-    k = np.arange(len(ref), dtype=np.float64)
-    if len(ref) < 3:
-        return float(ref[-1] - ref[0]) / max(len(ref) - 1, 1)
-    return float(np.polyfit(k, np.asarray(ref, dtype=np.float64), 1)[0])
-
-
-def _transition_time(v, edges, lo, hi, rate, rising):
-    """Median 10-90 % time around each edge (samples searched within +-half period)."""
-    if len(edges) == 0:
-        return None
-    p10, p90 = lo + 0.1 * (hi - lo), lo + 0.9 * (hi - lo)
-    out = []
-    win = int(max(4, min(len(v) // max(len(edges) * 2, 1), 100000)))
-    for e in edges[:200]:
-        e = int(e)
-        a, b = max(0, e - win), min(len(v), e + win)
-        seg = v[a:b]
-        c = e - a
-        if rising:
-            pre = np.nonzero(seg[:c + 1] <= p10)[0]
-            post = np.nonzero(seg[c:] >= p90)[0]
-        else:
-            pre = np.nonzero(seg[:c + 1] >= p90)[0]
-            post = np.nonzero(seg[c:] <= p10)[0]
-        if pre.size and post.size:
-            out.append((c + post[0]) - pre[-1])
-    return float(np.median(out)) / rate if out else None
 
 
 def analog(v, rate, clip_lo=None, clip_hi=None, edges_n=0, lsb=0.0):
