@@ -15,6 +15,7 @@ Claude Code:  claude mcp add -s user openm454 openm454-mcp     (works in every s
               `openm454 setup --dswave <folder>`; an env var would have to be given at registration instead
               (-e OPENM454_DSWAVE=<folder> -- openm454-mcp; in PowerShell the -- must be quoted: '--').
 """
+import atexit
 import ctypes
 import itertools
 import json
@@ -27,6 +28,7 @@ import time
 from . import __version__
 from .cli import STOP_REQUEST
 from .paths import PKG_PARENT, ROOT
+from .session.worker import WorkerClient
 
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
 STRUCTURED_SINCE = '2025-06-18'      # structuredContent in tool results
@@ -268,9 +270,43 @@ class Cli:
     """Runs openm454 CLI commands in child processes: the same package as this server (whatever the cwd or the
     installed copies) and the same data folder, so stop requests and state are shared."""
 
+    WARM_CMDS = ('info', 'capture', 'awg')
+
     def __init__(self, argv0=None):
         boot = 'import sys; sys.path.insert(0, %r); from openm454.cli import main; sys.exit(main())' % PKG_PARENT
         self.argv0 = list(argv0 or [sys.executable, '-X', 'utf8', '-c', boot])
+        self._worker = None
+        if argv0 is None and os.environ.get('OPENM454_MCP_WORKER', '1') != '0':
+            try:
+                idle_s = max(1.0, float(os.environ.get('OPENM454_WORKER_IDLE_S', '15.0')))
+            except ValueError:
+                idle_s = 15.0
+            worker_boot = (
+                'import os, sys; sys.path.insert(0, %r); '
+                'from openm454.scope import Scope; '
+                'from openm454.cli import dispatch_warm_command; '
+                'from openm454.session.worker import run_worker_loop; '
+                'sys.exit(run_worker_loop(Scope, dispatch_warm_command, idle_s=%r))'
+            ) % (PKG_PARENT, idle_s)
+            self._worker = WorkerClient(
+                [sys.executable, '-X', 'utf8', '-c', worker_boot],
+                env=dict(os.environ, OPENM454_HOME=ROOT),
+                idle_s=idle_s,
+            )
+            atexit.register(self.release_worker)
+
+    def release_worker(self):
+        if self._worker is not None:
+            self._worker.release()
+
+    def _can_warm(self, args):
+        if self._worker is None or not args or os.environ.get('OPENM454_NO_USB'):
+            return False
+        if args[0] not in self.WARM_CMDS or '--plan' in args:
+            return False
+        if args[0] == 'awg' and len(args) > 1 and args[1] == 'status':
+            return False
+        return True
 
     def _popen(self, args, stdout, stderr):
         kw = {}
@@ -283,7 +319,18 @@ class Cli:
         """-> the command's (last) JSON document, within about max_wall: past it an offline command is killed, a
         stream/log/watch is asked to stop (its result is returned), a scope command is left to the CLI's own
         watchdog (which stops the scope cleanly) and an error says so."""
+        if self._can_warm(args):
+            try:
+                return self._worker.call(list(args), max_wall)
+            except TimeoutError as exc:
+                raise ToolError('TIMEOUT_WATCHDOG',
+                                'openm454 %s did not finish within %.0f s' % (args[0], max_wall),
+                                'warm worker stopped; retry or raise max_wall_s') from exc
+            except RuntimeError as exc:
+                raise ToolError('INTERNAL', str(exc)) from exc
         kind = _kind(args)
+        if kind != 'offline':
+            self.release_worker()
         p = self._popen(args, subprocess.PIPE, subprocess.PIPE)
         try:
             out, err = p.communicate(timeout=max_wall)
@@ -308,6 +355,7 @@ class Cli:
         return doc
 
     def start(self, args, out_path, err_path):
+        self.release_worker()
         with open(out_path, 'wb') as fo, open(err_path, 'wb') as fe:
             return self._popen(args, fo, fe)
 
@@ -922,6 +970,7 @@ class Server:
 
     def shutdown(self):
         """stdin closed (or the loop ended): a recording must not outlive the client unattended."""
+        self.cli.release_worker()
         for j in self.running_jobs():
             if j.proc is None:
                 continue                         # started by an earlier server: left to its owner

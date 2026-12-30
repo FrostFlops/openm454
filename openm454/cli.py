@@ -393,8 +393,8 @@ def build_parser():
     ci.add_argument('--bind', action='store_true',
                     help='record the connected unit in the file (opens the scope): it is then refused on another unit')
     sub.add_parser('release', help='make sure the device is idle and released')
-    sub.add_parser('recover', help='reset and reload the FPGA (like a power-up) when the scope hangs; a scope '
-                                   'that does not answer register reads still needs a replug')
+    sub.add_parser('recover', help='clear EP 0x86 halt and reload the FPGA (like a power-up) when the scope hangs; '
+                                   'a scope whose bulk/control endpoints do not recover still needs a replug')
     sub.add_parser('stop', help='ask a running watch/stream/log (e.g. started in the background) to stop cleanly; '
                                 'never kill those processes')
     d = sub.add_parser('debug', help='maintenance only (not for experiments)')
@@ -986,11 +986,11 @@ def cmd_bench(args, scope=None):
     _emit(res)
 
 
-def cmd_awg(args, scope):
+def cmd_awg(args, scope, emit=True):
     from .units import si
     if args.awg_cmd == 'off':
-        _emit({'ok': True, 'cmd': 'awg', 'awg': scope.awg_off()}); return
-    if args.awg_cmd in ('sweep', 'burst', 'mod'):
+        res = {'ok': True, 'cmd': 'awg', 'awg': scope.awg_off()}
+    elif args.awg_cmd in ('sweep', 'burst', 'mod'):
         lv = dict(high=si(args.high, 'V', '--high'), low=si(args.low, 'V', '--low'), duty=si(args.duty, None, '--duty'),
                   cal=args.cal)
         if args.awg_cmd == 'sweep':
@@ -1004,23 +1004,26 @@ def cmd_awg(args, scope):
                                     args.mod_wave, si(args.mod_freq, 'Hz', '--mod-freq'), si(args.depth, None, '--depth'),
                                     si(args.deviation, 'Hz', '--deviation') if args.deviation else None,
                                     si(args.hop, 'Hz', '--hop') if args.hop else None, lv['duty'], cal=args.cal)
-        _emit({'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True})
-        return
-    if args.awg_cmd == 'dc':
-        _emit({'ok': True, 'cmd': 'awg', 'awg': scope.awg_dc(si(args.level, 'V', '--level'), cal=args.cal),
-               'persists_after_exit': True})
-        return
-    if args.awg_cmd == 'status':
-        _emit({'ok': True, 'cmd': 'awg', 'awg': scope.awg_status(), 'note': 'last state set by openm454 (device is write-only)'}); return
-    if args.vpp is not None:
-        vpp = si(args.vpp, 'V', '--vpp'); dc = si(args.dc, 'V', '--dc') if args.dc else vpp / 2
-        high, low = dc + vpp / 2, dc - vpp / 2
+        res = {'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True}
+    elif args.awg_cmd == 'dc':
+        res = {'ok': True, 'cmd': 'awg', 'awg': scope.awg_dc(si(args.level, 'V', '--level'), cal=args.cal),
+               'persists_after_exit': True}
+    elif args.awg_cmd == 'status':
+        res = {'ok': True, 'cmd': 'awg', 'awg': scope.awg_status(),
+               'note': 'last state set by openm454 (device is write-only)'}
     else:
-        high = si(args.high, 'V', '--high') if args.high else 3.0
-        low = si(args.low, 'V', '--low') if args.low else 0.0
-    st = scope.awg_set(args.wave, si(args.freq, 'Hz', '--freq'), high, low, si(args.duty, None, '--duty'),
-                       si(args.phase, None, '--phase'), cal=args.cal)
-    _emit({'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True})
+        if args.vpp is not None:
+            vpp = si(args.vpp, 'V', '--vpp'); dc = si(args.dc, 'V', '--dc') if args.dc else vpp / 2
+            high, low = dc + vpp / 2, dc - vpp / 2
+        else:
+            high = si(args.high, 'V', '--high') if args.high else 3.0
+            low = si(args.low, 'V', '--low') if args.low else 0.0
+        st = scope.awg_set(args.wave, si(args.freq, 'Hz', '--freq'), high, low, si(args.duty, None, '--duty'),
+                           si(args.phase, None, '--phase'), cal=args.cal)
+        res = {'ok': True, 'cmd': 'awg', 'awg': st, 'persists_after_exit': True}
+    if emit:
+        _emit(res)
+    return res
 
 
 def _awg_into(res, awg_st):
@@ -1341,3 +1344,29 @@ def main(argv=None):
 
 if __name__ == '__main__':
     sys.exit(main())
+
+
+def dispatch_warm_command(scope, argv):
+    """Execute a warmable CLI command (info, capture, awg) on an already-open Scope and return its JSON dict."""
+    from . import timing
+    try:
+        timing.activate()
+        args = build_parser().parse_args(list(argv))
+        if args.cmd == 'info':
+            return {'ok': True, 'cmd': 'info', **scope.info()}
+        if args.cmd == 'capture':
+            _, res = cmd_capture(args, scope, emit=False)
+            return res
+        if args.cmd == 'awg':
+            return cmd_awg(args, scope, emit=False)
+        return {'ok': False, 'cmd': args.cmd,
+                'error': {'code': 'INVALID_ARG', 'message': f'command {args.cmd!r} is not warm-dispatchable'}}
+    except DscopeError as e:
+        return {'ok': False, 'cmd': argv[0] if argv else '', 'error': e.to_dict()}
+    except SystemExit as e:
+        return {'ok': False, 'cmd': argv[0] if argv else '',
+                'error': {'code': 'INVALID_ARG', 'message': f'bad CLI arguments (exit {e.code})'}}
+    except Exception as e:
+        return {'ok': False, 'cmd': argv[0] if argv else '',
+                'error': {'code': 'INTERNAL', 'message': repr(e),
+                          'trace': traceback.format_exc().splitlines()[-6:]}}

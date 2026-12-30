@@ -7,6 +7,7 @@ import time
 from . import regs
 from .errors import DscopeError
 from .transport import Transport
+from .usb.recovery import run_recovery_plan
 
 FW_MIN, PANEL_MIN, BIN_MIN = 0x3110, 0x3100, 0x3100
 ZERO_INFO_ADDR, ZERO_INFO_BLOCKS, ZERO_INFO_BLOCK = 0x0000, 8, 64
@@ -30,9 +31,9 @@ class Device:
         left behind (error stop, killed process), so it is stopped before anything else is sent. An unconfigured
         FPGA cannot be running, and its configuration must stay the first write of the session.
 
-        reload_fpga=True (`openm454 recover`): reset and reconfigure the FPGA even
-        when it reports DONE, as the first write of the session: PROG_B low clears it exactly like a power-up, then
-        the verified bitstream is loaded. It cannot help when the MCU no longer answers register reads."""
+        reload_fpga=True (`openm454 recover`): clear halted EP 0x86 bulk pipe (L2) and reset/reconfigure the FPGA
+        even when it reports DONE, as the first write of the session: PROG_B low clears it exactly like a power-up,
+        then the verified bitstream is loaded. It cannot help when the MCU no longer answers register reads."""
         t0 = time.time()
         t = self.t.open()
         info = self.info
@@ -56,6 +57,7 @@ class Device:
         info['fpga_configured_now'] = False
         if reload_fpga:
             info['fpga_was_done'] = bool(status & 0x80)
+            info['recovery'] = run_recovery_plan(t, reload_fpga=True, clear_halt=True, usb_reset=False, log=t.log)
             self.fpga_config()
             info['fpga_configured_now'] = True
         elif status & 0x80:
@@ -126,7 +128,7 @@ class Device:
                     st = t.read16(regs.CTRL)
                     if st & ST_PASS:
                         break
-                    if t.read16(regs.CTRL) & ST_READY:
+                    if st & ST_READY:
                         break
                 t.read16(regs.SEC_DATA)
                 t.write(regs.SEC_DATA, k)

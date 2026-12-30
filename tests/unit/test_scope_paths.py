@@ -72,11 +72,14 @@ def test_trigger_wait_includes_the_record_time():
 def test_bulk_reads_are_padded_to_the_endpoint_max_packet():
     s = scope_with(RawCapture())
     st = st_a1()
-    want = s.plan(st)['geometry']['pkt_bytes']
+    geom = s.plan(st)['geometry']
+    want = geom['pkt_bytes']
     assert want % 1024                                   # the geometry really produces an unaligned read
+    assert geom['usb_packet_bytes'] == (want + 1023) // 1024 * 1024
+    assert geom['usb_packet_bytes'] % 1024 == 0
     with pytest.raises(DscopeError):
         s.capture(st)
-    assert s.engine.calls[0]['pkt_bytes'] == (want + 1023) // 1024 * 1024
+    assert s.engine.calls[0]['pkt_bytes'] == geom['usb_packet_bytes']
 
 
 def test_usb2_link_is_refused_before_any_run():

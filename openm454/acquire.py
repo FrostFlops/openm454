@@ -46,7 +46,9 @@ import usb1
 
 from . import regs
 from .errors import DscopeError
+from .session.buffer import allocate_capture_buf, append_urb_chunk, finalize_capture_buf
 from .transport import HINT_REOPEN, HINT_USBFS, usbfs_memory_mb
+from .usb.recovery import classify_ep86_fault, clear_bulk_halt
 
 HEAD_BYTES = 4096
 MIB = 1024 * 1024
@@ -345,6 +347,7 @@ class Engine:
         self._user_exc = None               # exception from on_chunk / stop_flag (caller code)
         self._trs = []
         self._head_tr = None
+        self._cap_buf = allocate_capture_buf(pkt_bytes, need_bytes=need_bytes, repeat=bool(repeat_frames))
 
         # the device is idle here: setup writes are direct control transfers
         for i, (addr, val) in enumerate(setup_writes):
@@ -405,11 +408,15 @@ class Engine:
                 error = 'start write failed: %s' % e.message if not cap.t_start else e.message
             except BaseException as exc:        # a bug in the engine loop: stop like a user stop, then re-raise
                 err = self._finish(cap, None)
+                if keep_data and not repeat_frames:
+                    cap.data = finalize_capture_buf(self._cap_buf)
                 if err:
                     raise self._device_error(err) from exc
                 raise
             error = self._finish(cap, error)
         finally:
+            if keep_data and not repeat_frames and self._cap_buf.chunks:
+                cap.data = finalize_capture_buf(self._cap_buf)
             if not self._stopping:              # something escaped before the reads were taken back
                 t.fail(t.failed or 'interrupted while stopping')
                 self._stopping = True
@@ -474,7 +481,7 @@ class Engine:
                 else:
                     cap.n_data += len(buf)
                     if keep_data:
-                        cap.data += buf
+                        append_urb_chunk(self._cap_buf, buf)
                 if on_chunk is not None:
                     try:
                         on_chunk(buf)
@@ -573,10 +580,12 @@ class Engine:
         return None
 
     def _stop_error(self, cap, why):
-        """DSWave error stop: send nothing; take the reads back; the session stays failed."""
+        """DSWave error stop: send nothing to vendor registers; take the reads back; clear halted bulk IN if needed."""
         t = self.t
         t.fail(why)
         self._stopping = True
         t.running = False
-        self._cancel_and_wait()
+        drained = self._cancel_and_wait()
+        if drained and not t.stale and classify_ep86_fault(why) == 'ep86_halt':
+            clear_bulk_halt(t.h, (EP_DATA,), log=t.log)
         cap.stop, cap.error = 'error', why

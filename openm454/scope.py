@@ -21,6 +21,7 @@ import numpy as np
 from . import calib, mso, timing, trigcheck
 from .errors import DscopeError
 from .capture import Capture, CODES_PER_DIV, CODE_MIN, CODE_MAX
+from .usb.align import EP_MAX_PACKET, effective_packet_bytes
 
 from .paths import ROOT
 STATE = os.path.join(ROOT, 'state')
@@ -35,7 +36,6 @@ EDGES = {'rise': 0, 'rising': 0, 'fall': 1, 'falling': 1, 'any': 2, 'both': 2,
 ANALOG_WAKE_SETTLE = 0.15
 OVERDRIVE_SETTLE = 0.3           # measured: 1500 div of overdrive at 1 mV/div needs ~215 ms to settle within 0.5 LSB
 MAX_SAMPLES = 400_000_000     # per channel; the 4 Gbit sample memory is the real bound (checked by mso)
-EP_MAX_PACKET = 1024          # EP 0x86 wMaxPacketSize; the USB 2 (high-speed) profile's 512 divides it
 
 
 @dataclass
@@ -778,7 +778,10 @@ class Scope:
         hal['trigger']['enable'] = int(bool(st.trig_source) and st.trig_mode != 'force')
         prog, geom = self._compile_ok(hal, warnings)
         repeat_guards(st, hal, geom, n)
-        return {'hal': hal, 'geometry': {k: v for k, v in geom.items() if k != '_regs'}, 'writes': len(prog),
+        pub_geom = {k: v for k, v in geom.items() if k != '_regs'}
+        if pub_geom.get('pkt_bytes'):
+            pub_geom['usb_packet_bytes'] = effective_packet_bytes(pub_geom['pkt_bytes'], repeat=bool(pub_geom.get('repeat')))
+        return {'hal': hal, 'geometry': pub_geom, 'writes': len(prog),
                 'program': ['%02X=%04X' % w for w in prog[:400]], 'warnings': warnings}
 
     @staticmethod
@@ -962,12 +965,7 @@ class Scope:
         analog_on = bool(geom.get('analog_rate'))
         if analog_on and not self._analog_awake:     # analog side idle before (or unknown): front end recovers
             settle = max(settle, ANALOG_WAKE_SETTLE)
-        pkt = geom['pkt_bytes']
-        if not geom.get('repeat'):        # repeat: one frame per transfer, a larger read would merge two frames
-            # Linux/xHCI: an EP 0x86 read that is not a multiple of the max packet ends in -EOVERFLOW as soon as a
-            # 1024-byte packet no longer fits the remaining buffer (the stream is byte-continuous, so a larger read
-            # is harmless)
-            pkt = (pkt + EP_MAX_PACKET - 1) // EP_MAX_PACKET * EP_MAX_PACKET
+        pkt = effective_packet_bytes(geom['pkt_bytes'], repeat=bool(geom.get('repeat')))
         # The three caches are committed only after the engine ran: a run that fails must not make the next run
         # skip the front-end waits or forget an overdriven input. Only the usbfs precheck (USB_NO_MEM when not even
         # the minimum queue fits) refuses before the setup program; a failed write, a USB_ERROR or USB_NO_MEM at
@@ -1162,6 +1160,8 @@ class Scope:
                'complete': self._check_complete(raw, geom),
                'digital_samples': n_d if frame['digital'] else None,
                'elapsed_ms': round((time.time() - t_begin) * 1000)}
+        if geom.get('pkt_bytes'):
+            acq['usb_packet_bytes'] = effective_packet_bytes(geom['pkt_bytes'], repeat=bool(geom.get('repeat')))
         if timing.active():              # a shortened profile must be visible in the data it produced
             acq['timing'] = timing.active()
         return {'version': 1, 'device': 'DSCope M454', 'time': time.strftime('%Y-%m-%dT%H:%M:%S'),

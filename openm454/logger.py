@@ -46,6 +46,7 @@ import numpy as np
 
 from . import packet, timing
 from .errors import DscopeError
+from .usb.align import effective_packet_bytes
 
 RING_BYTES = 512 * 2 ** 20           # device sample memory = loop ring
 BACKLOG_STOP = 480 * 2 ** 20         # stop a run once the device is this far ahead: the ring overwrote unread data at
@@ -103,6 +104,13 @@ def available_ram():
             m.dwLength = ctypes.sizeof(MS)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return int(m.ullAvailPhys)
+        try:
+            with open('/proc/meminfo', encoding='ascii') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
         return int(os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'))
     except (OSError, ValueError, AttributeError):
         return 8 * 2 ** 30
@@ -383,7 +391,9 @@ def plan(st, rate, duration=None, every=1.0, out_dir=None, storage='ram', ram_bu
         'chunks': (math.ceil(run_s / chunk_s) if run_s else None) if storage == 'disk' else None,
         'disk_free_gb': None if disk_free is None else round(disk_free / 1e9, 1),
         'max_duration_s': None if max_s is None else math.floor(max_s * 100) / 100, 'every_s': round(every, 6),
-        'small_packets': small, 'packet_bytes': geom['pkt_bytes'], 'transfers_planned': planned_transfers(geom),
+        'small_packets': small, 'packet_bytes': geom['pkt_bytes'],
+        'usb_packet_bytes': effective_packet_bytes(geom['pkt_bytes'], repeat=False),
+        'transfers_planned': planned_transfers(geom),
         'interleaved': fold, 'divider': divider, 'max_rate_hz': top,
         'readout_mb_s': round(R / 1e6, 1), 'readout_source': rsrc,
         'backlog_growth_mb_s': round(max(0.0, data_bps - R) / 1e6, 1), 'gapfree_max_s': gapfree,
@@ -1048,6 +1058,7 @@ def run(scope, st, pl, out_stem=None, emit=None, stop_flag=None, heartbeat=None,
            'backlog_max_mb': round(s['backlog_max'] / 1e6, 2), 'stop_reason': s['reason'],
            'unread_at_stop_mb': round(s['backlog'] / 1e6, 1),
            'head_word': '%08X' % int.from_bytes(raw.head[8:12], 'little'), 'stop': raw.stop,
+           'usb_packet_bytes': effective_packet_bytes(geom['pkt_bytes'], repeat=False),
            **queue_depth(raw), 'elapsed_s': round(time.time() - t0_wall, 3), **_timing()}
     res = {'ok': True, 'cmd': 'log', 'plan': public(pl), 'acq': acq}
     res.update(w.summary())

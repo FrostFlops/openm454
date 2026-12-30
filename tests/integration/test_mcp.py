@@ -453,3 +453,29 @@ def test_values_starting_with_a_dash_reach_the_cli():
     assert ns.window == '-2ms:0'
     ns = build_parser().parse_args(M.record_args({'mode': 'log', 'rate': '1M', 'offset': '-0.5V'}, plan=True))
     assert ns.offset == '-0.5V'
+
+
+def test_cli_routes_warmable_commands_to_worker_and_releases(monkeypatch):
+    monkeypatch.delenv('OPENM454_NO_USB', raising=False)
+    monkeypatch.setenv('OPENM454_MCP_WORKER', '1')
+    cli = M.Cli()
+    calls = []
+
+    class _FakeWorker:
+        def call(self, args, max_wall):
+            calls.append(('call', args, max_wall))
+            return {'ok': True, 'cmd': args[0]}
+
+        def release(self):
+            calls.append(('release',))
+
+    cli._worker = _FakeWorker()
+    assert cli.run(['info'], 10.0)['cmd'] == 'info'
+    assert cli.run(['capture', '-c', 'A0'], 10.0)['cmd'] == 'capture'
+    assert cli.run(['awg', 'set', '--wave', 'sine'], 10.0)['cmd'] == 'awg'
+    assert [c[0] for c in calls] == ['call', 'call', 'call']
+    cli._can_warm(['release'])
+    monkeypatch.setenv('OPENM454_NO_USB', '1')
+    assert not cli._can_warm(['info'])
+    cli.release_worker()
+    assert calls[-1] == ('release',)
